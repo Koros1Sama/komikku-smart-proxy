@@ -12,7 +12,9 @@ import {
   compressImageBufferV2 as compressImageBuffer,
   compressAndSliceForBundleV2 as compressAndSliceForBundle,
   detectCjpegliBinary,
+  parseBoolFlag,
 } from './pipeline.js';
+import { translateRawImageWithLens } from './lens-translator.js';
 
 const gzipAsync = promisify(zlib.gzip);
 const gunzipAsync = promisify(zlib.gunzip);
@@ -38,6 +40,7 @@ const MAX_REDIRECTS = 5;
 const CACHE_MAX_BYTES = Number(process.env.CACHE_MAX_BYTES || 32 * 1024 * 1024); // 32 MB RAM LRU cache
 const COVER_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours for compressed covers
 const HTML_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes for catalog/chapter HTML/JSON
+const TR_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes for /compress -> /tr/:id side-channel overlays
 const DEFAULT_UA =
   'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
@@ -218,6 +221,10 @@ const serverStats = {
   rateLimit429Count: 0,
   bytesOriginalTotal: 0,
   bytesCompressedTotal: 0,
+  translationsTotal: 0,
+  translationsSuccess: 0,
+  translationsArabicSkipped: 0,
+  translationsFailed: 0,
 };
 
 /**
@@ -1204,7 +1211,7 @@ export async function handleRequest(req, res) {
       JSON.stringify({
         status: 'ok',
         service: 'komikku-smart-proxy',
-        version: '2.4.0',
+        version: '2.5.0',
         engine: hasCjpegli ? 'sharp/libvips + google/jpegli' : 'sharp/libvips',
         features: [
           'avif-auto',
@@ -1224,6 +1231,7 @@ export async function handleRequest(req, res) {
           'lru-ram-cache',
           'keepalive-pool',
           'polite-anti-ban-limiter',
+          'lens-translate-ar',
         ],
         authRequired: Boolean(PROXY_KEY),
         uptimeSec: Math.round((Date.now() - serverStats.startedAt) / 1000),
@@ -1243,6 +1251,35 @@ export async function handleRequest(req, res) {
   if (!checkAuth(req, parsedUrl)) {
     res.writeHead(401, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Unauthorized: invalid or missing proxy key' }));
+    return;
+  }
+
+  // Translation overlay side-channel endpoint populated by /compress?tr=1
+  if (req.method === 'GET' && path.startsWith('/tr/')) {
+    const trId = path.slice(4).trim();
+    if (!/^[a-f0-9]{16,40}$/i.test(trId)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid translation id' }));
+      return;
+    }
+    const cachedTr = responseCache.get(`tr:${trId}`);
+    if (!cachedTr) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Translation overlay expired or not found' }));
+      return;
+    }
+    const acceptsGzip = String(req.headers['accept-encoding'] || '').includes('gzip');
+    const outBuf = acceptsGzip && cachedTr.gzipBuf ? cachedTr.gzipBuf : cachedTr.jsonBuf;
+    const outHeaders = {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': outBuf.length,
+      'Cache-Control': 'private, max-age=300',
+    };
+    if (acceptsGzip && cachedTr.gzipBuf) {
+      outHeaders['Content-Encoding'] = 'gzip';
+    }
+    res.writeHead(200, outHeaders);
+    res.end(outBuf);
     return;
   }
 
@@ -1349,7 +1386,9 @@ export async function handleRequest(req, res) {
       const jpgParam = parsedUrl.searchParams.get('jpg');
       const bwParam = parsedUrl.searchParams.get('bw');
       const fmtParam = parsedUrl.searchParams.get('fmt');
-      const isCoverRequest = Number(wParam) > 0 && Number(wParam) <= 480;
+      const wantTr = parseBoolFlag(parsedUrl.searchParams.get('tr'), false);
+      const targetLang = (parsedUrl.searchParams.get('tl') || 'ar').trim() || 'ar';
+      const isCoverRequest = !wantTr && Number(wParam) > 0 && Number(wParam) <= 480;
       const coverCacheKey = isCoverRequest
         ? `cover:${targetUrl}|${wParam}|${qParam}|${jpgParam}|${bwParam}|${fmtParam}`
         : null;
@@ -1379,6 +1418,9 @@ export async function handleRequest(req, res) {
           trim: parsedUrl.searchParams.get('trim'),
           autobw: parsedUrl.searchParams.get('autobw'),
           adaptive: parsedUrl.searchParams.get('adaptive'),
+          onPreQuantized: wantTr
+            ? (rawPixels, info) => translateRawImageWithLens(rawPixels, info, { targetLang })
+            : null,
         }),
       );
 
@@ -1409,6 +1451,26 @@ export async function handleRequest(req, res) {
         headers['X-Proxy-Bypass'] = result.tierLabel;
       }
 
+      if (wantTr && result.translation) {
+        serverStats.translationsTotal++;
+        const trStatus = result.translation.status || 'error';
+        headers['X-Translation-Status'] = trStatus;
+        if (trStatus === 'arabic') {
+          serverStats.translationsArabicSkipped++;
+        } else if (trStatus === 'ok' || trStatus === 'empty') {
+          serverStats.translationsSuccess++;
+          if (trStatus === 'ok') {
+            const trId = crypto.randomBytes(12).toString('hex');
+            const jsonBuf = Buffer.from(JSON.stringify(result.translation), 'utf8');
+            const gzipBuf = jsonBuf.length > 512 ? await gzipAsync(jsonBuf) : null;
+            responseCache.set(`tr:${trId}`, { jsonBuf, gzipBuf }, jsonBuf.length + (gzipBuf?.length || 0), TR_CACHE_TTL_MS);
+            headers['X-Translation-Id'] = trId;
+          }
+        } else {
+          serverStats.translationsFailed++;
+        }
+      }
+
       if (coverCacheKey && result.buffer.length <= 256 * 1024) {
         responseCache.set(coverCacheKey, { buffer: result.buffer, headers }, result.buffer.length, COVER_CACHE_TTL_MS);
       }
@@ -1435,10 +1497,15 @@ export async function handleRequest(req, res) {
       }
 
       const digitCount = computeBundleDigitCount(pages, body?.totalPages);
+      const wantTranslate = parseBoolFlag(body?.tr, false);
+      const targetLang = String(body?.targetLang || 'ar').trim() || 'ar';
       let origTotal = 0;
       let compTotal = 0;
       let succeededPages = 0;
       let filesPacked = 0;
+      let trSucceeded = 0;
+      let trArabicSkipped = 0;
+      let trFailed = 0;
       const pageSlices = {};
       const failedPages = [];
       let blockedFailures = 0;
@@ -1455,7 +1522,7 @@ export async function handleRequest(req, res) {
         if (archive) return;
         res.writeHead(200, {
           'Content-Type': 'application/zip',
-          'X-Bundle-Mode': 'streaming-v2',
+          'X-Bundle-Mode': wantTranslate ? 'streaming-v2-tr' : 'streaming-v2',
         });
         archive = archiver('zip', { store: true });
         archive.pipe(res);
@@ -1486,7 +1553,15 @@ export async function handleRequest(req, res) {
               userAgent: p.userAgent,
             });
             if (clientAborted) return;
-            const slices = await withSharpSlot(() => compressAndSliceForBundle(origBuf, magic, prefix, body));
+            const bundleOpts = wantTranslate
+              ? {
+                  ...body,
+                  tr: true,
+                  onSliceTranslate: (sliceRaw, sliceInfo) =>
+                    translateRawImageWithLens(sliceRaw, sliceInfo, { targetLang }),
+                }
+              : body;
+            const slices = await withSharpSlot(() => compressAndSliceForBundle(origBuf, magic, prefix, bundleOpts));
             if (clientAborted) return;
             if (!Array.isArray(slices) || slices.length === 0) {
               failedPages.push({ index: idx, url: p.url, error: 'Empty compressed slice output' });
@@ -1498,6 +1573,25 @@ export async function handleRequest(req, res) {
               sliceBytes += s.buffer.length;
               archive.append(s.buffer, { name: s.filename });
               filesPacked++;
+              if (wantTranslate && s.translation) {
+                serverStats.translationsTotal++;
+                const st = s.translation.status || 'error';
+                if (st === 'ok' || st === 'arabic' || st === 'empty') {
+                  if (st === 'arabic') {
+                    trArabicSkipped++;
+                    serverStats.translationsArabicSkipped++;
+                  } else {
+                    trSucceeded++;
+                    serverStats.translationsSuccess++;
+                  }
+                  archive.append(Buffer.from(JSON.stringify(s.translation), 'utf8'), {
+                    name: `_tr/${s.filename}.json`,
+                  });
+                } else {
+                  trFailed++;
+                  serverStats.translationsFailed++;
+                }
+              }
             }
             pageSlices[prefix] = slices.length;
             origTotal += origBuf.length;
@@ -1543,6 +1637,7 @@ export async function handleRequest(req, res) {
               succeededCount: filesPacked,
               pageSlices,
               failedPages,
+              ...(wantTranslate ? { trSucceeded, trArabicSkipped, trFailed } : {}),
             }),
             { name: '_bundle_meta.json' },
           );

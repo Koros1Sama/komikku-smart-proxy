@@ -636,27 +636,41 @@ export async function compressImageBufferV2(inputBuffer, magic, opts = {}) {
     estWidth = maxWidth;
   }
 
-  // Only decode raw pixels when vertical gutter trimming is worthwhile (tall non-animated strips)
+  // Only decode raw pixels when vertical gutter trimming is worthwhile or pre-quantized translation is requested
+  const onPreQuantized = typeof opts.onPreQuantized === 'function' ? opts.onPreQuantized : null;
   const shouldAttemptTrim = enableTrim && !isAnimated && estHeight >= 2000 && estWidth > 0 && estHeight / estWidth >= 2.5;
+  const needsRawDecode = shouldAttemptTrim || (!isAnimated && Boolean(onPreQuantized));
 
   let pipeline;
   let finalWidth = estWidth || srcWidth;
   let finalHeight = estHeight || srcHeight;
   let trimmedPx = 0;
+  let rawForTranslation = null;
+  let infoForTranslation = null;
 
   const prepOpts = { maxWidth, srcWidth, useGrayscale, forceGrayscale, analysis };
-  if (shouldAttemptTrim) {
+  if (needsRawDecode) {
     const prep = applyResizeAndTonalPrep(
       sharp(inputBuffer, { limitInputPixels: MAX_INPUT_PIXELS }),
       prepOpts,
     );
     const { data: rawPixels, info } = await prep.raw().toBuffer({ resolveWithObject: true });
     snapNearWhiteAndBlack(rawPixels, info.channels);
-    const trimmed = trimVerticalGutters(rawPixels, info);
-    trimmedPx = trimmed.trimmedPx;
-    finalWidth = trimmed.info.width;
-    finalHeight = trimmed.info.height;
-    pipeline = sharp(trimmed.data, { raw: trimmed.info });
+    if (shouldAttemptTrim) {
+      const trimmed = trimVerticalGutters(rawPixels, info);
+      trimmedPx = trimmed.trimmedPx;
+      finalWidth = trimmed.info.width;
+      finalHeight = trimmed.info.height;
+      rawForTranslation = trimmed.data;
+      infoForTranslation = trimmed.info;
+      pipeline = sharp(trimmed.data, { raw: trimmed.info });
+    } else {
+      finalWidth = info.width;
+      finalHeight = info.height;
+      rawForTranslation = rawPixels;
+      infoForTranslation = info;
+      pipeline = sharp(rawPixels, { raw: info });
+    }
   } else {
     pipeline = applyResizeAndTonalPrep(
       sharp(inputBuffer, { animated: isAnimated && !wantJpg, limitInputPixels: MAX_INPUT_PIXELS }),
@@ -664,7 +678,7 @@ export async function compressImageBufferV2(inputBuffer, magic, opts = {}) {
     );
   }
 
-  const encoded = await encodePreparedPipeline(pipeline, {
+  const encodePromise = encodePreparedPipeline(pipeline, {
     width: finalWidth,
     height: finalHeight,
     quality: effectiveQ,
@@ -673,9 +687,15 @@ export async function compressImageBufferV2(inputBuffer, magic, opts = {}) {
     isGrayscale: useGrayscale,
     isAnimated,
   });
+  const translationPromise =
+    onPreQuantized && rawForTranslation && infoForTranslation
+      ? Promise.resolve(onPreQuantized(rawForTranslation, infoForTranslation)).catch(() => null)
+      : Promise.resolve(null);
 
-  // Strict No-Gain guard: never deliver a larger payload than the original
-  if (encoded.buffer.length >= inputBuffer.length) {
+  const [encoded, translation] = await Promise.all([encodePromise, translationPromise]);
+
+  // Strict No-Gain guard: never deliver a larger payload than the original (unless trim changed geometry with translation)
+  if (encoded.buffer.length >= inputBuffer.length && (trimmedPx === 0 || !translation)) {
     return {
       buffer: inputBuffer,
       ext: magic === 'jpeg' ? 'jpg' : magic,
@@ -685,6 +705,7 @@ export async function compressImageBufferV2(inputBuffer, magic, opts = {}) {
       autoBw: useGrayscale && !forceGrayscale,
       trimmedPx: 0,
       formatName: magic,
+      translation: trimmedPx === 0 ? translation : null,
     };
   }
 
@@ -702,6 +723,7 @@ export async function compressImageBufferV2(inputBuffer, magic, opts = {}) {
     autoBw: useGrayscale && !forceGrayscale,
     trimmedPx,
     formatName: encoded.formatName,
+    translation,
   };
 }
 
@@ -709,8 +731,8 @@ export async function compressImageBufferV2(inputBuffer, magic, opts = {}) {
  * V2 Turbo-CBZ Chapter Bundler processor:
  *  - Auto B&W + Hazy scan cleanup + Adaptive quality
  *  - Smart Vertical Gutter Trimming
- *  - Seam-Aware Slicing (SmartStitch) into <= 3800px segments (never cuts speech bubbles!)
- *  - Encodes every slice in lag-free AVIF (or WebP/JPEG when requested)
+ *  - Seam-Aware Slicing (SmartStitch) into <= 3800px segments (<= 3200px when translating!)
+ *  - Encodes every slice in lag-free AVIF (or WebP/JPEG when requested) in parallel with optional Lens translation
  */
 export async function compressAndSliceForBundleV2(inputBuffer, magic, pageIndexStr, opts = {}) {
   const maxWidth = clampInt(opts.w, 0, 4096, 900);
@@ -720,7 +742,10 @@ export async function compressAndSliceForBundleV2(inputBuffer, magic, pageIndexS
   const enableAutoBw = parseBoolFlag(opts.autobw, true);
   const enableAdaptive = parseBoolFlag(opts.adaptive, true);
   const enableTrim = parseBoolFlag(opts.trim, true);
-  const maxSliceHeight = clampInt(opts.maxSliceHeight, 1500, 4000, 3800);
+  const wantTranslate = parseBoolFlag(opts.tr, false);
+  const onSliceTranslate = typeof opts.onSliceTranslate === 'function' ? opts.onSliceTranslate : null;
+  const requestedSliceMax = clampInt(opts.maxSliceHeight, 1500, 4000, 3800);
+  const maxSliceHeight = wantTranslate || onSliceTranslate ? Math.min(requestedSliceMax, 3200) : requestedSliceMax;
   const fmtRaw = String(opts.fmt || 'auto').trim().toLowerCase();
   const fmt = ['auto', 'avif', 'webp', 'jpg', 'jpeg'].includes(fmtRaw) ? fmtRaw : 'auto';
 
@@ -728,7 +753,7 @@ export async function compressAndSliceForBundleV2(inputBuffer, magic, pageIndexS
   const isAnimated = (meta.pages || 1) > 1;
   if (isAnimated || !meta.width || !meta.height) {
     const single = await compressImageBufferV2(inputBuffer, magic, opts);
-    return [{ filename: `${pageIndexStr}.${single.ext}`, buffer: single.buffer }];
+    return [{ filename: `${pageIndexStr}.${single.ext}`, buffer: single.buffer, translation: single.translation || null }];
   }
 
   const analysis = enableAutoBw || enableAdaptive
@@ -748,53 +773,63 @@ export async function compressAndSliceForBundleV2(inputBuffer, magic, pageIndexS
   let { data: rawPixels, info } = await basePipe.raw().toBuffer({ resolveWithObject: true });
   snapNearWhiteAndBlack(rawPixels, info.channels);
 
+  let trimmedPx = 0;
   if (enableTrim) {
     const trimmed = trimVerticalGutters(rawPixels, info);
     rawPixels = trimmed.data;
     info = trimmed.info;
+    trimmedPx = trimmed.trimmedPx;
   }
 
   const isTall = info.height > maxSliceHeight && info.height / info.width > 2.2;
   if (!isTall) {
-    const encoded = await encodePreparedPipeline(sharp(rawPixels, { raw: info }), {
-      width: info.width,
-      height: info.height,
-      quality: effectiveQ,
-      fmt,
-      wantJpg,
-      isGrayscale: useGrayscale,
-      isAnimated: false,
-    });
-    if (encoded.buffer.length >= inputBuffer.length) {
+    const [encoded, translation] = await Promise.all([
+      encodePreparedPipeline(sharp(rawPixels, { raw: info }), {
+        width: info.width,
+        height: info.height,
+        quality: effectiveQ,
+        fmt,
+        wantJpg,
+        isGrayscale: useGrayscale,
+        isAnimated: false,
+      }),
+      onSliceTranslate ? Promise.resolve(onSliceTranslate(rawPixels, info)).catch(() => null) : Promise.resolve(null),
+    ]);
+    if (encoded.buffer.length >= inputBuffer.length && (trimmedPx === 0 || !translation)) {
       const origExt = magic === 'jpeg' ? 'jpg' : magic;
-      return [{ filename: `${pageIndexStr}.${origExt}`, buffer: inputBuffer }];
+      return [{ filename: `${pageIndexStr}.${origExt}`, buffer: inputBuffer, translation: trimmedPx === 0 ? translation : null }];
     }
-    return [{ filename: `${pageIndexStr}.${encoded.ext}`, buffer: encoded.buffer }];
+    return [{ filename: `${pageIndexStr}.${encoded.ext}`, buffer: encoded.buffer, translation }];
   }
 
   const segments = findSeamAwareCuts(rawPixels, info, maxSliceHeight);
   const slices = [];
+  const rowStride = info.width * info.channels;
 
   for (let i = 0; i < segments.length; i++) {
     const { top, height } = segments[i];
     const suffix = String(i + 1).padStart(3, '0');
-    const slicePipe = sharp(rawPixels, {
-      raw: { width: info.width, height: info.height, channels: info.channels },
-    }).extract({ left: 0, top, width: info.width, height });
+    const sliceRaw = rawPixels.subarray(top * rowStride, (top + height) * rowStride);
+    const sliceInfo = { width: info.width, height, channels: info.channels };
+    const slicePipe = sharp(sliceRaw, { raw: sliceInfo });
 
-    const encoded = await encodePreparedPipeline(slicePipe, {
-      width: info.width,
-      height,
-      quality: effectiveQ,
-      fmt,
-      wantJpg,
-      isGrayscale: useGrayscale,
-      isAnimated: false,
-    });
+    const [encoded, translation] = await Promise.all([
+      encodePreparedPipeline(slicePipe, {
+        width: info.width,
+        height,
+        quality: effectiveQ,
+        fmt,
+        wantJpg,
+        isGrayscale: useGrayscale,
+        isAnimated: false,
+      }),
+      onSliceTranslate ? Promise.resolve(onSliceTranslate(sliceRaw, sliceInfo)).catch(() => null) : Promise.resolve(null),
+    ]);
 
     slices.push({
       filename: `${pageIndexStr}__${suffix}.${encoded.ext}`,
       buffer: encoded.buffer,
+      translation,
     });
   }
 

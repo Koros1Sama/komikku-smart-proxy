@@ -25,6 +25,18 @@ import {
   findSeamAwareCuts,
   mapQualityToAvif,
 } from './pipeline.js';
+import {
+  encodeLensTranslateRequest,
+  decodeLensTranslateResponse,
+  extractLineText,
+} from './lens-proto.js';
+import {
+  cleanBidiControls,
+  isPredominantlyArabic,
+  analyzeBorderRing,
+  buildOverlayFromLensResponse,
+  translateRawImageWithLens,
+} from './lens-translator.js';
 
 function makeNoisyColorBuffer(width, height) {
   const raw = Buffer.alloc(width * height * 3);
@@ -458,5 +470,192 @@ describe('Tier 0 Hardening: Node 20+ Pinned Lookup, Cross-Origin Redirects, Stre
       sanitized[0].assets[0].browser_download_url,
       'https://komikku-smart-proxy.onrender.com/korotomi-update/asset/12345?k=secret_key',
     );
+  });
+});
+
+// Helper to build synthetic LensOverlayServerResponse protobuf bytes for deterministic unit tests
+function pbVarint(v) {
+  let n = BigInt(v);
+  const out = [];
+  while (n > 0x7fn) {
+    out.push(Number((n & 0x7fn) | 0x80n));
+    n >>= 7n;
+  }
+  out.push(Number(n));
+  return Buffer.from(out);
+}
+function pbFloat(fn, val) {
+  const b = Buffer.alloc(4);
+  b.writeFloatLE(val, 0);
+  return Buffer.concat([pbVarint((fn << 3) | 5), b]);
+}
+function pbLen(fn, buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf, 'utf8');
+  return Buffer.concat([pbVarint((fn << 3) | 2), pbVarint(b.length), b]);
+}
+function pbVar(fn, val) {
+  return Buffer.concat([pbVarint((fn << 3) | 0), pbVarint(val)]);
+}
+
+describe('Google Lens Protobuf & Arabic Overlay Engine', () => {
+  it('encodes valid LensOverlayServerRequest and decodes LensOverlayServerResponse with patches', () => {
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+    const reqBuf = encodeLensTranslateRequest({
+      imageBytes: fakeJpeg,
+      width: 800,
+      height: 1200,
+      targetLanguage: 'ar',
+    });
+    assert.ok(reqBuf.length > 40);
+    assert.ok(reqBuf.includes(Buffer.from('ar', 'utf8')));
+    assert.ok(reqBuf.includes(fakeJpeg));
+
+    const boxBuf = Buffer.concat([
+      pbFloat(1, 0.5),
+      pbFloat(2, 0.25),
+      pbFloat(3, 0.4),
+      pbFloat(4, 0.08),
+      pbFloat(5, 0.0),
+      pbVar(6, 1),
+    ]);
+    const geomBuf = pbLen(1, boxBuf);
+    const wordBuf = Buffer.concat([pbLen(2, 'Hello'), pbLen(3, ' ')]);
+    const wordBuf2 = pbLen(2, 'World');
+    const srcLine = Buffer.concat([pbLen(1, wordBuf), pbLen(1, wordBuf2), pbLen(2, geomBuf)]);
+    const paraBuf = Buffer.concat([pbLen(2, srcLine), pbLen(3, geomBuf), pbVar(4, 0), pbLen(5, 'en')]);
+    const textBuf = Buffer.concat([pbLen(1, pbLen(1, paraBuf)), pbLen(2, 'en')]);
+
+    const translatedStr = 'مرحبا\u200F بالعالم';
+    const trStyle = Buffer.concat([pbVar(1, 0xff111111), pbVar(2, 0xffffffff)]);
+    const trWord1 = Buffer.concat([pbVar(1, 0), pbVar(2, 6)]);
+    const trWord2 = Buffer.concat([pbVar(1, 7), pbVar(2, translatedStr.length)]);
+    const fakeWebp = Buffer.from('RIFF\x10\x00\x00\x00WEBPVP8 ');
+    const bgData = Buffer.concat([
+      pbLen(1, fakeWebp),
+      pbVar(2, 64),
+      pbVar(3, 16),
+      pbFloat(4, 0.2),
+      pbFloat(5, 0.15),
+      pbVar(6, 3),
+    ]);
+    const trLine = Buffer.concat([
+      pbVar(1, 0),
+      pbVar(2, translatedStr.length),
+      pbLen(3, trStyle),
+      pbLen(5, trWord1),
+      pbLen(5, trWord2),
+      pbLen(9, bgData),
+    ]);
+    const trData = Buffer.concat([
+      pbLen(1, pbVar(1, 1)), // SUCCESS
+      pbLen(2, 'ar'),
+      pbLen(3, 'en'),
+      pbLen(4, translatedStr),
+      pbLen(5, trLine),
+      pbVar(7, 1), // RTL
+      pbVar(8, 2), // CENTER
+    ]);
+    const objectsResp = Buffer.concat([pbLen(3, textBuf), pbLen(4, pbLen(10, trData))]);
+    const serverResp = pbLen(2, objectsResp);
+
+    const decoded = decodeLensTranslateResponse(serverResp);
+    assert.equal(decoded.errorType, 0);
+    assert.equal(decoded.text.contentLanguage, 'en');
+    assert.equal(decoded.text.paragraphs.length, 1);
+    assert.equal(decoded.deepGleams.length, 1);
+    assert.equal(decoded.deepGleams[0].translation, translatedStr);
+    assert.equal(extractLineText(translatedStr, decoded.deepGleams[0].lines[0], null), translatedStr);
+
+    // 1) Flat white speech bubble -> should classify as solid and strip WebP patch + strip BiDi \u200F
+    const whiteRaw = Buffer.alloc(200 * 200 * 3, 255);
+    const flatOverlay = buildOverlayFromLensResponse(decoded, whiteRaw, { width: 200, height: 200, channels: 3 }, 'ar');
+    assert.equal(flatOverlay.status, 'ok');
+    assert.equal(flatOverlay.blocks.length, 1);
+    assert.equal(flatOverlay.blocks[0].lines[0].text, 'مرحبا بالعالم');
+    assert.equal(flatOverlay.blocks[0].lines[0].bgMode, 'solid');
+    assert.equal(flatOverlay.blocks[0].lines[0].patchB64, null);
+
+    // 2) Noisy colored art -> should classify as patch and preserve WebP patch
+    const noisyRaw = makeNoisyColorBuffer(200, 200);
+    const patchOverlay = buildOverlayFromLensResponse(decoded, noisyRaw, { width: 200, height: 200, channels: 3 }, 'ar');
+    assert.equal(patchOverlay.blocks[0].lines[0].bgMode, 'patch');
+    assert.equal(patchOverlay.blocks[0].lines[0].patchB64, fakeWebp.toString('base64'));
+  });
+
+  it('detects predominantly Arabic text and strips invisible BiDi controls', () => {
+    assert.equal(isPredominantlyArabic('مرحباً بك في الفصل الأول من المانجا'), true);
+    assert.equal(isPredominantlyArabic('Hello world chapter 12!'), false);
+    assert.equal(isPredominantlyArabic('こんにちは世界'), false);
+    assert.equal(cleanBidiControls('\u200Fنص\u200B  عربي\u202E'), 'نص عربي');
+  });
+
+  it('analyzes 3px border rings accurately and wires /tr/:id & /health', async () => {
+    const whiteRaw = Buffer.alloc(100 * 100 * 3, 250);
+    const flatRing = analyzeBorderRing(whiteRaw, { width: 100, height: 100, channels: 3 }, {
+      centerX: 0.5,
+      centerY: 0.5,
+      width: 0.4,
+      height: 0.2,
+    });
+    assert.equal(flatRing.isFlat, true);
+    assert.equal(flatRing.hex, '#FAFAFA');
+
+    const noisyRing = analyzeBorderRing(makeNoisyColorBuffer(100, 100), { width: 100, height: 100, channels: 3 }, {
+      centerX: 0.5,
+      centerY: 0.5,
+      width: 0.4,
+      height: 0.2,
+    });
+    assert.equal(noisyRing.isFlat, false);
+
+    // Verify /tr/:id rejects invalid id with 400 and missing id with 404
+    const callRoute = async (url) => {
+      const req = Readable.from([]);
+      req.method = 'GET';
+      req.url = url;
+      req.headers = {};
+      let status = 0;
+      const chunks = [];
+      await handleRequest(req, {
+        writeHead(c) { status = c; },
+        end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b))); },
+      });
+      return { status, body: Buffer.concat(chunks).toString('utf8') };
+    };
+    assert.equal((await callRoute('/tr/not-hex!')).status, 400);
+    assert.equal((await callRoute('/tr/0123456789abcdef01234567')).status, 404);
+    const health = await callRoute('/health');
+    assert.equal(health.status, 200);
+    assert.ok(JSON.parse(health.body).features.includes('lens-translate-ar'));
+  });
+
+  it('caps slice height <= 3200 when tr=1 in compressAndSliceForBundle and survives Lens error gracefully', async () => {
+    const raw = makeNoisyColorBuffer(300, 4200);
+    const png = await sharp(raw, { raw: { width: 300, height: 4200, channels: 3 } }).png().toBuffer();
+    let called = 0;
+    const slices = await compressAndSliceForBundle(png, 'png', '001', {
+      w: 300,
+      q: 60,
+      fmt: 'webp',
+      trim: false,
+      tr: true,
+      maxSliceHeight: 3800,
+      onSliceTranslate: async (_sliceRaw, sliceInfo) => {
+        called++;
+        assert.ok(sliceInfo.height <= 3200, `Expected slice <= 3200px, got ${sliceInfo.height}`);
+        return { v: 1, target: 'ar', status: 'ok', srcLang: 'en', w: sliceInfo.width, h: sliceInfo.height, blocks: [] };
+      },
+    });
+    assert.equal(slices.length, 2);
+    assert.equal(called, 2);
+    assert.equal(slices[0].translation.status, 'ok');
+
+    // Non-fatal degradation when Lens endpoint fails
+    const errOverlay = await translateRawImageWithLens(
+      Buffer.alloc(64 * 64 * 3, 255),
+      { width: 64, height: 64, channels: 3 },
+      { endpoint: 'http://127.0.0.1:1/unreachable', maxRetries: 0, timeoutMs: 300 },
+    );
+    assert.equal(errOverlay.status, 'error');
   });
 });
