@@ -1,0 +1,47 @@
+name: Deploy Korotomi Image Relay (Vercel Edge)
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'relay-vercel/**'
+      - '.github/workflows/deploy-relay-vercel.yml'
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Vercel Global Authentication
+        env:
+          VERCEL_AUTH: ${{ secrets.VERCEL_AUTH_JSON }}
+          VERCEL_CONFIG: ${{ secrets.VERCEL_CONFIG_JSON }}
+        run: |
+          mkdir -p ~/.config/com.vercel.cli ~/.local/share/com.vercel.cli ~/.vercel
+          if [ -n "$VERCEL_AUTH" ]; then
+            printf '%s' "$VERCEL_AUTH" > ~/.config/com.vercel.cli/auth.json
+            printf '%s' "$VERCEL_AUTH" > ~/.local/share/com.vercel.cli/auth.json
+            printf '%s' "$VERCEL_AUTH" > ~/.vercel/auth.json
+          fi
+          if [ -n "$VERCEL_CONFIG" ]; then
+            printf '%s' "$VERCEL_CONFIG" > ~/.config/com.vercel.cli/config.json
+            printf '%s' "$VERCEL_CONFIG" > ~/.local/share/com.vercel.cli/config.json
+            printf '%s' "$VERCEL_CONFIG" > ~/.vercel/config.json
+          fi
+
+      - name: Deploy to Vercel Production
+        working-directory: relay-vercel
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+        run: |
+          npx --yes vercel@latest link --yes --project korotomi-image-relay --scope "${VERCEL_ORG_ID:-team_SYso2o6L4hc49njYuLDaZWb1}" --token "$VERCEL_TOKEN"
+          URL=$(npx --yes vercel@latest deploy --prod --yes --token "$VERCEL_TOKEN")
+          echo "DEPLOYED_URL=$URL"
+          echo "Production alias: https://korotomi-image-relay.vercel.app"

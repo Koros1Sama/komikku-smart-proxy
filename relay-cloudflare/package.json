@@ -1,0 +1,9 @@
+{
+  "name": "korotomi-image-relay-cf",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "wrangler deploy"
+  }
+}

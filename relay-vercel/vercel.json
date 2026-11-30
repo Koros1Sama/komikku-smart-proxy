@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    { "source": "/", "destination": "/api/relay" },
+    { "source": "/health", "destination": "/api/relay" },
+    { "source": "/r", "destination": "/api/relay" },
+    { "source": "/v1/:path*", "destination": "/api/relay?path=:path*" }
+  ]
+}
