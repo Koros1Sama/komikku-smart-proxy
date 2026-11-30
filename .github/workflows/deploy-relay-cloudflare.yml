@@ -18,9 +18,32 @@ jobs:
         with:
           node-version: 22
 
+      - name: Ensure workers.dev subdomain is registered
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          SUB=$(curl -sS -H "Authorization: Bearer $CF_TOKEN" "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/workers/subdomain" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d?.result?.subdomain || '');")
+          if [ -z "$SUB" ]; then
+            echo "Registering workers.dev subdomain..."
+            for cand in korotomi-relay korotomi-cdn koros-korotomi koros-relay-$RANDOM; do
+              RES=$(curl -sS -X PUT -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: application/json" \
+                -d "{\"subdomain\":\"$cand\"}" \
+                "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/workers/subdomain")
+              OK=$(echo "$RES" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d?.success ? d?.result?.subdomain : '');")
+              if [ -n "$OK" ]; then
+                SUB="$OK"
+                break
+              fi
+            done
+          fi
+          echo "WORKERS_SUBDOMAIN=$SUB"
+          echo "WORKER_URL=https://korotomi-image-relay.${SUB}.workers.dev"
+
       - name: Deploy Cloudflare Worker
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: relay-cloudflare
+          wranglerVersion: '4'

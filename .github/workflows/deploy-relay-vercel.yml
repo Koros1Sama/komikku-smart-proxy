@@ -38,10 +38,11 @@ jobs:
       - name: Deploy to Vercel Production
         working-directory: relay-vercel
         env:
-          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          V_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          ORG_SCOPE: ${{ secrets.VERCEL_ORG_ID }}
         run: |
-          npx --yes vercel@latest link --yes --project korotomi-image-relay --scope "${VERCEL_ORG_ID:-team_SYso2o6L4hc49njYuLDaZWb1}" --token "$VERCEL_TOKEN"
-          URL=$(npx --yes vercel@latest deploy --prod --yes --token "$VERCEL_TOKEN")
+          unset VERCEL_ORG_ID VERCEL_PROJECT_ID
+          npx --yes vercel@latest link --yes --project korotomi-image-relay --scope "${ORG_SCOPE:-team_SYso2o6L4hc49njYuLDaZWb1}" --token "$V_TOKEN"
+          URL=$(npx --yes vercel@latest deploy --prod --yes --token "$V_TOKEN")
           echo "DEPLOYED_URL=$URL"
-          echo "Production alias: https://korotomi-image-relay.vercel.app"
+          echo "PRODUCTION_ALIAS=https://korotomi-image-relay.vercel.app"
