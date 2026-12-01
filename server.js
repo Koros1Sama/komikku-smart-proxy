@@ -1138,7 +1138,7 @@ async function handleKorotomiUpdateRequest(req, res, parsedUrl, path) {
             port: cdnParsed.port || 443,
             path: `${cdnParsed.pathname}${cdnParsed.search}`,
             method: 'GET',
-            timeout: 30_000,
+            timeout: 60_000,
             headers: upstreamHeaders,
           },
           (cdnRes) => {
@@ -1149,12 +1149,20 @@ async function handleKorotomiUpdateRequest(req, res, parsedUrl, path) {
             if (cdnRes.headers['content-length']) outHeaders['Content-Length'] = cdnRes.headers['content-length'];
             if (cdnRes.headers['content-range']) outHeaders['Content-Range'] = cdnRes.headers['content-range'];
             if (cdnRes.headers['accept-ranges']) outHeaders['Accept-Ranges'] = cdnRes.headers['accept-ranges'];
+            if (cdnRes.headers.etag) outHeaders.ETag = cdnRes.headers.etag;
             if (cdnRes.headers['content-disposition']) {
               outHeaders['Content-Disposition'] = cdnRes.headers['content-disposition'];
             }
             res.writeHead(cdnRes.statusCode || 200, outHeaders);
             cdnRes.pipe(res);
-            cdnRes.on('end', resolve);
+            cdnRes.on('end', () => {
+              if (!cdnRes.complete) {
+                reject(new HttpError(502, 'Upstream APK stream ended prematurely'));
+              } else {
+                resolve();
+              }
+            });
+            cdnRes.on('aborted', () => reject(new HttpError(502, 'Upstream APK stream aborted')));
             cdnRes.on('error', reject);
           },
         );
@@ -1176,7 +1184,8 @@ async function handleKorotomiUpdateRequest(req, res, parsedUrl, path) {
         res.writeHead(status, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: err.message || 'APK download failed' }));
       } else if (!res.writableEnded) {
-        res.end();
+        // Destroy socket on mid-stream error so client NEVER mistakes a truncated stream for clean EOF
+        res.destroy(err instanceof Error ? err : new Error('APK stream interrupted'));
       }
     }
     return;
