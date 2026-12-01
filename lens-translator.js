@@ -148,9 +148,18 @@ export function analyzeBorderRing(rawPixels, info, box) {
 
   const pushPixel = (px, py) => {
     const off = py * stride + px * channels;
-    const r = rawPixels[off];
-    const g = channels >= 3 ? rawPixels[off + 1] : r;
-    const b = channels >= 3 ? rawPixels[off + 2] : r;
+    let r = rawPixels[off];
+    let g = channels >= 3 ? rawPixels[off + 1] : r;
+    let b = channels >= 3 ? rawPixels[off + 2] : r;
+    if (channels === 4) {
+      const a = rawPixels[off + 3];
+      if (a < 255) {
+        const inv = 255 - a;
+        r = Math.round((r * a + 255 * inv) / 255);
+        g = Math.round((g * a + 255 * inv) / 255);
+        b = Math.round((b * a + 255 * inv) / 255);
+      }
+    }
     rs.push(r);
     gs.push(g);
     bs.push(b);
@@ -221,20 +230,24 @@ function convexHullNormalized(points) {
   return lower.concat(upper);
 }
 
-function boxCornersNormalized(box) {
-  const hw = box.width / 2;
-  const hh = box.height / 2;
+function boxCornersNormalized(box, imgW = 1, imgH = 1) {
+  const w = Math.max(1, imgW);
+  const h = Math.max(1, imgH);
+  const cxPx = box.centerX * w;
+  const cyPx = box.centerY * h;
+  const hwPx = (box.width * w) / 2;
+  const hhPx = (box.height * h) / 2;
   const cosA = Math.cos(box.rotationZ || 0);
   const sinA = Math.sin(box.rotationZ || 0);
   const offsets = [
-    [-hw, -hh],
-    [hw, -hh],
-    [hw, hh],
-    [-hw, hh],
+    [-hwPx, -hhPx],
+    [hwPx, -hhPx],
+    [hwPx, hhPx],
+    [-hwPx, hhPx],
   ];
   return offsets.map(([dx, dy]) => [
-    Math.max(0, Math.min(1, box.centerX + dx * cosA - dy * sinA)),
-    Math.max(0, Math.min(1, box.centerY + dx * sinA + dy * cosA)),
+    Math.max(0, Math.min(1, (cxPx + dx * cosA - dy * sinA) / w)),
+    Math.max(0, Math.min(1, (cyPx + dx * sinA + dy * cosA) / h)),
   ]);
 }
 
@@ -435,29 +448,30 @@ export function buildOverlayFromLensResponse(decoded, rawPixels, info, targetLan
     const builtLines = [];
     const hullPoints = [];
 
-    const pairCount = Math.min(tr.lines.length, para.lines.length);
-    for (let lIdx = 0; lIdx < pairCount; lIdx++) {
-      const tLine = tr.lines[lIdx];
+    // Iterate ALL source lines so extra lines (when Lens merges lines) are STILL erased & included in hull!
+    for (let lIdx = 0; lIdx < para.lines.length; lIdx++) {
       const sLine = para.lines[lIdx];
       const lBox = sLine?.box;
       if (!lBox || lBox.width <= 0 || lBox.height <= 0) continue;
 
       if (shouldReflow) {
-        hullPoints.push(...boxCornersNormalized(lBox));
+        hullPoints.push(...boxCornersNormalized(lBox, width, height));
       }
 
-      const rawLineText = extractLineText(tr.translation, tLine, tr.lines[lIdx + 1]);
-      const lineText = cleanBidiControls(rawLineText);
+      const tLine = tr.lines[lIdx] || null;
+      const lineText = tLine
+        ? cleanBidiControls(extractLineText(tr.translation, tLine, tr.lines[lIdx + 1]))
+        : '';
       const ring = analyzeBorderRing(rawPixels, info, lBox);
-      const hasPatch = Boolean(tLine.backgroundImage?.bytes && tLine.backgroundImage.bytes.length > 0);
+      const hasPatch = Boolean(tLine?.backgroundImage?.bytes && tLine.backgroundImage.bytes.length > 0);
       const useSolid = ring.isFlat || !hasPatch;
 
       builtLines.push({
         text: lineText,
         box: packBox(lBox),
         bgMode: useSolid ? 'solid' : 'patch',
-        bgColor: ring.isFlat ? ring.hex : argbToHex(tLine.backgroundColor),
-        textColor: argbToHex(tLine.textColor),
+        bgColor: ring.isFlat ? ring.hex : (tLine ? argbToHex(tLine.backgroundColor) : pBgColor),
+        textColor: tLine ? argbToHex(tLine.textColor) : pTextColor,
         patchB64: useSolid ? null : tLine.backgroundImage.bytes.toString('base64'),
         padV: useSolid ? 0 : round4(tLine.backgroundImage.verticalPadding || 0),
         padH: useSolid ? 0 : round4(tLine.backgroundImage.horizontalPadding || 0),

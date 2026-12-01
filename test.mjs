@@ -37,6 +37,16 @@ import {
   buildOverlayFromLensResponse,
   translateRawImageWithLens,
 } from './lens-translator.js';
+import {
+  isBlockedHostname as cfIsBlockedHostname,
+  parseSafeHttpUrl as cfParseSafeHttpUrl,
+  fetchWithSafeRedirects as cfFetchWithSafeRedirects,
+} from './relay-cloudflare/src/index.js';
+import {
+  isBlockedHostname as vercelIsBlockedHostname,
+  parseSafeHttpUrl as vercelParseSafeHttpUrl,
+  fetchWithSafeRedirects as vercelFetchWithSafeRedirects,
+} from './relay-vercel/api/relay.js';
 
 function makeNoisyColorBuffer(width, height) {
   const raw = Buffer.alloc(width * height * 3);
@@ -657,5 +667,88 @@ describe('Google Lens Protobuf & Arabic Overlay Engine', () => {
       { endpoint: 'http://127.0.0.1:1/unreachable', maxRetries: 0, timeoutMs: 300 },
     );
     assert.equal(errOverlay.status, 'error');
+  });
+
+  it('erases ALL source lines even when Lens merges fewer translated lines (prevents un-erased English)', () => {
+    const whiteRaw = Buffer.alloc(200 * 200 * 3, 255);
+    const decoded = {
+      errorType: 0,
+      text: {
+        contentLanguage: 'en',
+        paragraphs: [
+          {
+            writingDirection: 0,
+            box: { centerX: 0.5, centerY: 0.5, width: 0.6, height: 0.3, rotationZ: 0 },
+            lines: [
+              { text: 'LINE ONE', box: { centerX: 0.5, centerY: 0.4, width: 0.5, height: 0.08, rotationZ: 0 } },
+              { text: 'LINE TWO', box: { centerX: 0.5, centerY: 0.5, width: 0.5, height: 0.08, rotationZ: 0 } },
+              { text: 'LINE THREE', box: { centerX: 0.5, centerY: 0.6, width: 0.5, height: 0.08, rotationZ: 0 } },
+            ],
+          },
+        ],
+      },
+      deepGleams: [
+        {
+          statusCode: 1,
+          sourceLanguage: 'en',
+          translation: 'ترجمة مختصرة',
+          writingDirection: 1,
+          alignment: 2,
+          lines: [
+            { start: 0, end: 12, textColor: 0xff000000, backgroundColor: 0xffffffff, words: [], backgroundImage: null },
+          ],
+        },
+      ],
+    };
+    const overlay = buildOverlayFromLensResponse(decoded, whiteRaw, { width: 200, height: 200, channels: 3 }, 'ar');
+    assert.equal(overlay.status, 'ok');
+    assert.equal(overlay.blocks.length, 1);
+    assert.equal(overlay.blocks[0].reflow, true);
+    assert.equal(overlay.blocks[0].lines.length, 3, 'All 3 source lines must be kept for Pass-1 erasure');
+    assert.equal(overlay.blocks[0].lines[2].text, '');
+    assert.ok(overlay.blocks[0].hull.length >= 4, 'Convex hull must enclose all 3 source lines');
+  });
+});
+
+describe('2-Hop Relays SSRF & server.js resilience (v1.17.0 audit fixes)', () => {
+  it('blocks IPv4-mapped IPv6, link-local, multicast, and redirect SSRF on BOTH Cloudflare & Vercel relays', async () => {
+    for (const [name, isBlocked, parseSafe, safeFetch] of [
+      ['cloudflare', cfIsBlockedHostname, cfParseSafeHttpUrl, cfFetchWithSafeRedirects],
+      ['vercel', vercelIsBlockedHostname, vercelParseSafeHttpUrl, vercelFetchWithSafeRedirects],
+    ]) {
+      assert.equal(isBlocked('::ffff:127.0.0.1'), true, `${name} must block dotted IPv4-mapped loopback`);
+      assert.equal(isBlocked('::ffff:7f00:1'), true, `${name} must block hex IPv4-mapped loopback`);
+      assert.equal(isBlocked('fe80::1'), true, `${name} must block IPv6 link-local`);
+      assert.equal(isBlocked('ff02::1'), true, `${name} must block IPv6 multicast`);
+      assert.equal(parseSafe('http://[::ffff:127.0.0.1]/secret'), null, `${name} URL parser must block v4-mapped IPv6`);
+      assert.equal(parseSafe('http://169.254.169.254/latest/meta-data/'), null, `${name} must block AWS metadata IP`);
+      assert.ok(parseSafe('https://cdn.example.com/ch1/001.jpg'), `${name} must allow public CDN`);
+
+      // Redirect SSRF test: public URL 302 -> http://127.0.0.1/admin MUST be blocked with 403!
+      const mockFetch = async () =>
+        new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/admin' } });
+      const res = await safeFetch(
+        new URL('https://cdn.example.com/start.jpg'),
+        'GET',
+        new Headers(),
+        new AbortController().signal,
+        mockFetch,
+      );
+      assert.ok(res.errorResponse, `${name} must reject 302 redirect to loopback`);
+      assert.equal(res.errorResponse.status, 403);
+    }
+  });
+
+  it('returns HTTP 400 cleanly on malformed request URLs instead of crashing Node', async () => {
+    const req = Readable.from([]);
+    req.method = 'GET';
+    req.url = 'http://[::1'; // malformed URL
+    req.headers = {};
+    let status = 0;
+    await handleRequest(req, {
+      writeHead(c) { status = c; },
+      end() {},
+    });
+    assert.equal(status, 400);
   });
 });

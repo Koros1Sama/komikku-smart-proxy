@@ -687,9 +687,13 @@ export async function compressImageBufferV2(inputBuffer, magic, opts = {}) {
     isGrayscale: useGrayscale,
     isAnimated,
   });
+  const RACE_TRANSLATE_DEADLINE_MS = 6500;
   const translationPromise =
     onPreQuantized && rawForTranslation && infoForTranslation
-      ? Promise.resolve(onPreQuantized(rawForTranslation, infoForTranslation)).catch(() => null)
+      ? Promise.race([
+          Promise.resolve(onPreQuantized(rawForTranslation, infoForTranslation)).catch(() => null),
+          new Promise((resolve) => setTimeout(() => resolve(null), RACE_TRANSLATE_DEADLINE_MS).unref?.()),
+        ])
       : Promise.resolve(null);
 
   const [encoded, translation] = await Promise.all([encodePromise, translationPromise]);

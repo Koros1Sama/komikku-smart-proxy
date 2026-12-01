@@ -411,7 +411,13 @@ export function decodeLensTranslateResponse(buf) {
     if (fn === 2 && wt === WIRE_LEN) {
       iterateFields(r.readBytesSlice(), (ofn, owt, or) => {
         if (ofn === 3 && owt === WIRE_LEN) {
-          text = decodeText(or.readBytesSlice());
+          const decodedText = decodeText(or.readBytesSlice());
+          if (decodedText.paragraphs.length > 0) {
+            text.paragraphs.push(...decodedText.paragraphs);
+          }
+          if (!text.contentLanguage && decodedText.contentLanguage) {
+            text.contentLanguage = decodedText.contentLanguage;
+          }
           return true;
         }
         if (ofn === 4 && owt === WIRE_LEN) {

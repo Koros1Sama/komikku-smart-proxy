@@ -16,6 +16,7 @@ const DEFAULT_UA =
   'Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Mobile Safari/537.36';
 const MAX_CONTENT_LENGTH = 30 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 14_000;
+const MAX_REDIRECTS = 4;
 
 function decodeBase64Url(input) {
   if (!input || input === '-') return '';
@@ -27,8 +28,21 @@ function decodeBase64Url(input) {
   return new TextDecoder('utf-8').decode(bytes);
 }
 
-function isBlockedHostname(hostname) {
-  const h = (hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+function isPrivateIpv4Octets(a, b) {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    a >= 224
+  );
+}
+
+export function isBlockedHostname(hostname) {
+  const h = (hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!h) return true;
   if (
     h === 'localhost' ||
@@ -44,31 +58,47 @@ function isBlockedHostname(hostname) {
   ) {
     return true;
   }
+
   const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
   if (ipv4) {
-    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    const octets = [Number(ipv4[1]), Number(ipv4[2]), Number(ipv4[3]), Number(ipv4[4])];
+    if (octets.some((o) => o > 255)) return true;
+    if (isPrivateIpv4Octets(octets[0], octets[1])) return true;
+  }
+
+  if (h.includes(':')) {
     if (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      a >= 224
+      h === '::1' ||
+      h === '::' ||
+      /^0*:0*:0*:0*:0*:0*:0*:[01]$/.test(h) ||
+      h.startsWith('fc') ||
+      h.startsWith('fd') ||
+      /^fe[89ab]/.test(h) ||
+      h.startsWith('ff')
     ) {
       return true;
     }
-  }
-  if (h.includes(':')) {
-    if (h === '::1' || h === '::' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) {
+    const v4MappedDotted = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+    if (v4MappedDotted) {
+      const a = Number(v4MappedDotted[1]);
+      const b = Number(v4MappedDotted[2]);
+      if (isPrivateIpv4Octets(a, b)) return true;
+    }
+    const v4MappedHex = /^(?:::ffff:|(?:0+:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h);
+    if (v4MappedHex) {
+      const hi = parseInt(v4MappedHex[1], 16);
+      const a = (hi >> 8) & 0xff;
+      const b = hi & 0xff;
+      if (isPrivateIpv4Octets(a, b)) return true;
+    }
+    if (h.startsWith('2002:') || h.startsWith('64:ff9b:')) {
       return true;
     }
   }
   return false;
 }
 
-function parseSafeHttpUrl(raw) {
+export function parseSafeHttpUrl(raw) {
   if (!raw || typeof raw !== 'string' || raw.length > 4096) return null;
   try {
     const u = new URL(raw.trim());
@@ -80,6 +110,56 @@ function parseSafeHttpUrl(raw) {
   }
 }
 
+function cancelBodyQuietly(res) {
+  try {
+    if (res && res.body && typeof res.body.cancel === 'function') {
+      res.body.cancel().catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export async function fetchWithSafeRedirects(initialUrl, method, headers, signal, fetchFn = fetch) {
+  let currentUrl = initialUrl;
+  let currentHeaders = new Headers(headers);
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const res = await fetchFn(currentUrl.toString(), {
+      method,
+      headers: currentHeaders,
+      redirect: 'manual',
+      signal,
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      cancelBodyQuietly(res);
+      if (!location || hop === MAX_REDIRECTS) {
+        return { errorResponse: new Response('Too many or invalid redirects', { status: 502, headers: { 'cache-control': 'no-store' } }) };
+      }
+      let resolved;
+      try {
+        resolved = new URL(location, currentUrl).toString();
+      } catch {
+        return { errorResponse: new Response('Malformed redirect URL', { status: 502, headers: { 'cache-control': 'no-store' } }) };
+      }
+      const nextSafe = parseSafeHttpUrl(resolved);
+      if (!nextSafe) {
+        return { errorResponse: new Response('Disallowed redirect target', { status: 403, headers: { 'cache-control': 'no-store' } }) };
+      }
+      if (nextSafe.origin !== currentUrl.origin) {
+        currentHeaders = new Headers(currentHeaders);
+        currentHeaders.delete('Origin');
+        currentHeaders.set('Referer', `${nextSafe.origin}/`);
+      }
+      currentUrl = nextSafe;
+      continue;
+    }
+    return { response: res };
+  }
+  return { errorResponse: new Response('Too many redirects', { status: 502, headers: { 'cache-control': 'no-store' } }) };
+}
+
 export default async function handler(request) {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return new Response('Method Not Allowed', { status: 405 });
@@ -88,13 +168,13 @@ export default async function handler(request) {
   const reqUrl = new URL(request.url);
   const p = reqUrl.pathname;
 
-  if (p === '/' || p === '/health' || p === '/api/relay' && !reqUrl.searchParams.has('u') && !reqUrl.searchParams.has('path')) {
+  if (p === '/' || p === '/health' || (p === '/api/relay' && !reqUrl.searchParams.has('u') && !reqUrl.searchParams.has('path'))) {
     return new Response(
       JSON.stringify({
         status: 'ok',
         service: 'korotomi-image-relay',
         platform: 'vercel-edge',
-        version: '1.0.0',
+        version: '1.1.0',
         protocol: '/v1/<b64url(referer)|->/<b64url(imageUrl)>.jpg',
       }),
       {
@@ -110,7 +190,7 @@ export default async function handler(request) {
   let targetRaw = '';
   let refRaw = '';
 
-  const relPath = reqUrl.searchParams.get('path') || (p.startsWith('/v1/') ? p.slice(4) : '');
+  const relPath = p.startsWith('/v1/') ? p.slice(4) : (reqUrl.searchParams.get('path') || '');
   if (relPath) {
     const slashIdx = relPath.indexOf('/');
     if (slashIdx <= 0) return new Response('Invalid relay path', { status: 400 });
@@ -152,33 +232,37 @@ export default async function handler(request) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    const upstream = await fetch(targetUrl.toString(), {
-      method: request.method,
-      headers: upstreamHeaders,
-      redirect: 'follow',
-      signal: controller.signal,
-    });
+    const result = await fetchWithSafeRedirects(targetUrl, request.method, upstreamHeaders, controller.signal);
+    if (result.errorResponse) return result.errorResponse;
+    const upstream = result.response;
 
-    if (!upstream.ok) {
+    if (upstream.status !== 200) {
+      cancelBodyQuietly(upstream);
       return new Response(`Upstream HTTP ${upstream.status}`, {
         status: upstream.status === 404 ? 404 : 502,
         headers: { 'cache-control': 'no-store', 'x-upstream-status': String(upstream.status) },
       });
     }
 
-    const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+    const rawContentType = upstream.headers.get('content-type') || '';
+    const contentType = rawContentType.split(';')[0].trim().toLowerCase();
     const isImage =
       contentType.startsWith('image/') ||
       contentType === 'application/octet-stream' ||
       contentType === 'binary/octet-stream' ||
       contentType === '';
     if (!isImage || contentType.includes('svg') || contentType.includes('html')) {
-      return new Response(`Rejected non-image content-type: ${contentType}`, { status: 415 });
+      cancelBodyQuietly(upstream);
+      return new Response(`Rejected non-image content-type: ${contentType}`, {
+        status: 415,
+        headers: { 'cache-control': 'no-store' },
+      });
     }
 
     const contentLength = Number(upstream.headers.get('content-length') || '0');
     if (contentLength > MAX_CONTENT_LENGTH) {
-      return new Response('Image too large', { status: 413 });
+      cancelBodyQuietly(upstream);
+      return new Response('Image too large', { status: 413, headers: { 'cache-control': 'no-store' } });
     }
 
     const respHeaders = new Headers({
@@ -191,6 +275,9 @@ export default async function handler(request) {
       respHeaders.set('content-length', String(contentLength));
     }
 
+    if (request.method === 'HEAD') {
+      cancelBodyQuietly(upstream);
+    }
     return new Response(request.method === 'HEAD' ? null : upstream.body, {
       status: 200,
       headers: respHeaders,

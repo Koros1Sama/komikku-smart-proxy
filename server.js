@@ -1125,6 +1125,18 @@ async function handleKorotomiUpdateRequest(req, res, parsedUrl, path) {
   if (assetMatch) {
     try {
       const signedUrl = await resolvePrivateAssetSignedUrl(assetMatch[1]);
+      // Default: 302 Redirect directly to GitHub's short-lived signed CDN URL (saves 99.99% of Render's 5 GB/mo quota
+      // and supports native Range/206 downloads). Pass ?stream=1 to force server-side streaming fallback.
+      const forceStream = parsedUrl.searchParams.get('stream') === '1';
+      if (!forceStream) {
+        res.writeHead(302, {
+          Location: signedUrl,
+          'Cache-Control': 'private, no-store',
+        });
+        res.end();
+        return;
+      }
+
       const cdnParsed = new URL(signedUrl);
       const upstreamHeaders = { 'User-Agent': 'Korotomi-Update-Gateway/1.0' };
       if (req.headers.range) {
@@ -1132,6 +1144,20 @@ async function handleKorotomiUpdateRequest(req, res, parsedUrl, path) {
       }
 
       await new Promise((resolve, reject) => {
+        let settled = false;
+        const doneResolve = () => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        };
+        const doneReject = (e) => {
+          if (!settled) {
+            settled = true;
+            reject(e);
+          }
+        };
+
         const cdnReq = https.request(
           {
             hostname: cdnParsed.hostname,
@@ -1154,28 +1180,37 @@ async function handleKorotomiUpdateRequest(req, res, parsedUrl, path) {
               outHeaders['Content-Disposition'] = cdnRes.headers['content-disposition'];
             }
             res.writeHead(cdnRes.statusCode || 200, outHeaders);
-            cdnRes.pipe(res);
+            // MUST use { end: false } so res.end() is NEVER called before we verify cdnRes.complete === true!
+            cdnRes.pipe(res, { end: false });
             cdnRes.on('end', () => {
               if (!cdnRes.complete) {
-                reject(new HttpError(502, 'Upstream APK stream ended prematurely'));
+                doneReject(new HttpError(502, 'Upstream APK stream ended prematurely'));
               } else {
-                resolve();
+                if (!res.writableEnded) res.end();
+                doneResolve();
               }
             });
-            cdnRes.on('aborted', () => reject(new HttpError(502, 'Upstream APK stream aborted')));
-            cdnRes.on('error', reject);
+            cdnRes.on('aborted', () => doneReject(new HttpError(502, 'Upstream APK stream aborted')));
+            cdnRes.on('error', doneReject);
           },
         );
         const onClientClose = () => {
           if (!res.writableEnded) cdnReq.destroy();
-          resolve();
+          doneResolve();
         };
-        if (typeof res.on === 'function') res.on('close', onClientClose);
+        const onClientError = () => {
+          cdnReq.destroy();
+          doneResolve();
+        };
+        if (typeof res.on === 'function') {
+          res.on('close', onClientClose);
+          res.on('error', onClientError);
+        }
         cdnReq.on('timeout', () => {
           cdnReq.destroy();
-          reject(new HttpError(504, 'APK stream timed out'));
+          doneReject(new HttpError(504, 'APK stream timed out'));
         });
-        cdnReq.on('error', (err) => reject(new HttpError(502, err.message)));
+        cdnReq.on('error', (err) => doneReject(new HttpError(502, err.message)));
         cdnReq.end();
       });
     } catch (err) {
@@ -1196,7 +1231,31 @@ async function handleKorotomiUpdateRequest(req, res, parsedUrl, path) {
 }
 
 export async function handleRequest(req, res) {
-  const parsedUrl = new URL(req.url || '/', `http://localhost:${PORT}`);
+  if (typeof res.on === 'function') {
+    res.on('error', () => {});
+  }
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(req.url || '/', `http://localhost:${PORT}`);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Malformed request URL' }));
+    return;
+  }
+  try {
+    await handleRequestInner(req, res, parsedUrl);
+  } catch (err) {
+    if (!res.headersSent) {
+      const status = err instanceof HttpError ? err.status : 500;
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Internal server error' }));
+    } else if (!res.writableEnded) {
+      res.destroy(err instanceof Error ? err : new Error('Request stream error'));
+    }
+  }
+}
+
+async function handleRequestInner(req, res, parsedUrl) {
   const path = parsedUrl.pathname;
 
   if (req.method === 'GET' && path.startsWith('/korotomi-update/')) {
@@ -1539,11 +1598,14 @@ export async function handleRequest(req, res) {
           if (typeof res.on === 'function') {
             res.on('finish', resolve);
             res.on('close', resolve);
+            res.on('error', reject);
           } else {
             archive.on('end', resolve);
           }
           archive.on('error', reject);
         });
+        // Prevent unhandled rejection if client aborts before archiveDone is awaited
+        archiveDone.catch(() => {});
       };
 
       try {
@@ -1671,7 +1733,8 @@ export async function handleRequest(req, res) {
         res.writeHead(status, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: err.message || 'Chapter bundle failed' }));
       } else if (!res.writableEnded) {
-        res.end();
+        // Destroy socket on mid-bundle error so client NEVER mistakes a truncated ZIP for clean EOF
+        res.destroy(err instanceof Error ? err : new Error('Chapter bundle stream interrupted'));
       }
     }
     return;
