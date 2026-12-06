@@ -188,6 +188,24 @@ describe('V2 Content Analysis, Gutter Trimming & Seam-Aware Slicing', () => {
     assert.equal(clean['CF-Connecting-IP'], undefined);
   });
 
+  it('forwards POST Content-Type from outer request and deduplicates case-insensitive headers', () => {
+    const rawHeaders = {
+      'user-agent': 'CustomUA/1.0',
+      'X-Requested-With': 'XMLHttpRequest',
+    };
+    const b64 = Buffer.from(JSON.stringify(rawHeaders), 'utf8').toString('base64');
+    const clean = parseForwardedHeaders(
+      b64,
+      'https://lekmanga.net/manga/test/',
+      'FallbackUA',
+      'application/x-www-form-urlencoded; charset=utf-8',
+    );
+    assert.equal(clean['Content-Type'], 'application/x-www-form-urlencoded; charset=utf-8');
+    const uaKeys = Object.keys(clean).filter((k) => k.toLowerCase() === 'user-agent');
+    assert.equal(uaKeys.length, 1);
+    assert.equal(clean[uaKeys[0]], 'CustomUA/1.0');
+  });
+
   it('evicts oldest entries cleanly in ByteLruCache without exceeding byte cap', () => {
     const cache = new ByteLruCache(100);
     cache.set('a', 'valA', 20, 60_000);

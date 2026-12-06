@@ -674,15 +674,28 @@ const BLOCKED_FORWARD_HEADERS = new Set([
 /**
  * Decodes Base64-encoded JSON header map from X-Target-Headers, filtering out hop-by-hop headers.
  */
-export function parseForwardedHeaders(encodedHeader, fallbackRef, fallbackUa) {
+export function parseForwardedHeaders(encodedHeader, fallbackRef, fallbackUa, fallbackContentType = null) {
   const clean = {
     'User-Agent': (fallbackUa || DEFAULT_UA).replace(/[\r\n]/g, ' ').slice(0, 300),
     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8',
     'Accept-Encoding': 'gzip, deflate, br',
   };
+  const setCaseInsensitive = (key, val) => {
+    const lower = key.toLowerCase();
+    for (const existing of Object.keys(clean)) {
+      if (existing.toLowerCase() === lower) {
+        delete clean[existing];
+      }
+    }
+    clean[key] = val;
+  };
   const safeRef = sanitizeReferer(fallbackRef);
   if (safeRef) {
-    clean['Referer'] = safeRef;
+    setCaseInsensitive('Referer', safeRef);
+  }
+  const safeCt = String(fallbackContentType || '').replace(/[\r\n]/g, ' ').trim().slice(0, 256);
+  if (safeCt && !safeCt.toLowerCase().startsWith('application/octet-stream')) {
+    setCaseInsensitive('Content-Type', safeCt);
   }
 
   if (encodedHeader) {
@@ -704,7 +717,7 @@ export function parseForwardedHeaders(encodedHeader, fallbackRef, fallbackUa) {
             continue;
           }
           const val = String(rawVal ?? '').replace(/[\r\n]/g, ' ').slice(0, 4096);
-          if (val) clean[k] = val;
+          if (val) setCaseInsensitive(k, val);
         }
       }
     } catch {
@@ -772,10 +785,13 @@ async function safeFetchUpstreamBridge(
 
     const reqHeaders = { ...currentHeaders };
     const hasBodyMethod = currentMethod === 'POST' || currentMethod === 'PUT' || currentMethod === 'PATCH';
-    if (currentBody && currentBody.length > 0 && hasBodyMethod) {
-      reqHeaders['Content-Length'] = String(currentBody.length);
+    if (hasBodyMethod) {
+      // Always include Content-Length (including "0" for empty Madara POST /ajax/chapters/ calls)
+      // so strict Nginx/Cloudflare/WordPress servers never reject with HTTP 400/411!
+      reqHeaders['Content-Length'] = String(currentBody ? currentBody.length : 0);
     } else {
       delete reqHeaders['Content-Length'];
+      delete reqHeaders['content-length'];
     }
 
     // Release originLimiter slot BEFORE following redirects (prevents same-host deadlock!)
@@ -1365,10 +1381,12 @@ async function handleRequestInner(req, res, parsedUrl) {
       const targetMethod = (req.headers['x-target-method'] || parsedUrl.searchParams.get('method') || 'GET')
         .toString()
         .toUpperCase();
+      const isBodyMethod = targetMethod === 'POST' || targetMethod === 'PUT' || targetMethod === 'PATCH';
       const forwardHeaders = parseForwardedHeaders(
         req.headers['x-target-headers'],
         parsedUrl.searchParams.get('ref') || req.headers['x-target-referer'],
         parsedUrl.searchParams.get('ua') || req.headers['user-agent'],
+        isBodyMethod ? req.headers['content-type'] : null,
       );
       const reqBody = req.method === 'POST' ? await readRawBody(req) : null;
       const clientAcceptsGzip = String(req.headers['accept-encoding'] || '').includes('gzip');
