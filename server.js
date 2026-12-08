@@ -20,6 +20,7 @@ const gzipAsync = promisify(zlib.gzip);
 const gunzipAsync = promisify(zlib.gunzip);
 const brotliDecompressAsync = promisify(zlib.brotliDecompress);
 const inflateAsync = promisify(zlib.inflate);
+const inflateRawAsync = promisify(zlib.inflateRaw);
 
 const PORT = Number(process.env.PORT || 7860);
 const PROXY_KEY = (process.env.PROXY_KEY || '').trim();
@@ -28,11 +29,31 @@ const KOROTOMI_RELEASES_PUBLIC_WEB = (
   process.env.KOROTOMI_RELEASES_PUBLIC_WEB || 'https://github.com/Koros1Sama/korotomi-releases'
 ).trim().replace(/\/+$/, '');
 const KOROTOMI_RELEASE_GH_TOKEN = (process.env.KOROTOMI_RELEASE_GH_TOKEN || '').trim();
-const KOROTOMI_UPDATE_KEY = (
-  process.env.KOROTOMI_UPDATE_KEY || 'krtm_upd_9f4b2a7e8c1d5036e9a4f2c7b8103d5e'
-).trim();
+const LEGACY_DEFAULT_UPDATE_KEY = 'krtm_upd_9f4b2a7e8c1d5036e9a4f2c7b8103d5e';
+const KOROTOMI_UPDATE_KEYS = (() => {
+  const fromList = (process.env.KOROTOMI_UPDATE_KEYS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const single = (process.env.KOROTOMI_UPDATE_KEY || '').trim();
+  const combined = [...new Set([...fromList, ...(single ? [single] : [])])];
+  return combined.length > 0 ? combined : [LEGACY_DEFAULT_UPDATE_KEY];
+})();
+const KOROTOMI_UPDATE_KEY = KOROTOMI_UPDATE_KEYS[0];
+const PUBLIC_BASE_URL = (
+  process.env.PUBLIC_BASE_URL ||
+  process.env.RENDER_EXTERNAL_URL ||
+  ''
+).trim().replace(/\/+$/, '');
 const RELEASE_CACHE_TTL_MS = 5 * 60 * 1000;
-let releaseCacheEntry = { data: null, expiresAt: 0 };
+const RELEASE_REFRESH_COOLDOWN_MS = 60 * 1000;
+let releaseCacheEntry = { data: null, expiresAt: 0, lastForcedRefreshAt: 0 };
+const MAX_INFLIGHT_COMPRESS = Math.max(1, Number(process.env.MAX_INFLIGHT_COMPRESS || 3));
+const MAX_CONCURRENT_BUNDLES = Math.max(1, Number(process.env.MAX_CONCURRENT_BUNDLES || 1));
+const MAX_CONCURRENT_APK_STREAMS = Math.max(1, Number(process.env.MAX_CONCURRENT_APK_STREAMS || 2));
+let inflightCompressCount = 0;
+let inflightBundleCount = 0;
+let inflightApkStreamCount = 0;
 const MAX_DOWNLOAD_BYTES = Number(process.env.MAX_DOWNLOAD_BYTES || 35 * 1024 * 1024); // 35 MB cap
 const MAX_FETCH_BYTES = Number(process.env.MAX_FETCH_BYTES || 15 * 1024 * 1024); // 15 MB cap for HTML/JSON bridge
 const FETCH_TIMEOUT_MS = Number(process.env.FETCH_TIMEOUT_MS || 15000);
@@ -174,16 +195,14 @@ export class PerOriginPoliteLimiter {
           state.queue.push(attempt);
           return;
         }
-        const waitMs = Math.max(0, this.minIntervalMs - (Date.now() - state.lastStartMs));
+        const now = Date.now();
+        const waitMs = Math.max(0, this.minIntervalMs - (now - state.lastStartMs));
+        state.active++;
+        // Reserve pacing slot synchronously BEFORE setTimeout so simultaneous callers stagger cleanly!
+        state.lastStartMs = now + waitMs;
         if (waitMs > 0) {
-          state.active++;
-          setTimeout(() => {
-            state.lastStartMs = Date.now();
-            resolve();
-          }, waitMs);
+          setTimeout(resolve, waitMs);
         } else {
-          state.active++;
-          state.lastStartMs = Date.now();
           resolve();
         }
       };
@@ -287,10 +306,60 @@ export function extractPaginatedNextUrls(baseUrl, bodyText, maxPages = SPECULATI
     .map(([, url]) => url);
 }
 
+function getHeaderCI(headersObj, targetLower) {
+  if (!headersObj || typeof headersObj !== 'object') return '';
+  for (const [k, v] of Object.entries(headersObj)) {
+    if (k.toLowerCase() === targetLower) return String(v ?? '');
+  }
+  return '';
+}
+
+function isBinaryMimeType(contentType) {
+  const ct = String(contentType || '').toLowerCase().split(';')[0].trim();
+  return (
+    ct.startsWith('image/') ||
+    ct.startsWith('video/') ||
+    ct.startsWith('audio/') ||
+    ct === 'application/zip' ||
+    ct === 'application/octet-stream' ||
+    ct === 'application/vnd.android.package-archive'
+  );
+}
+
+/**
+ * Shared header-aware cache key for /fetch and speculative pagination prefetch.
+ * Returns null whenever request carries auth/cookie/CSRF/no-cache headers so private
+ * responses are never cached or prefetched, and separates HTML vs JSON/AJAX responses.
+ */
+export function buildFetchCacheKey(targetUrl, forwardHeaders = {}) {
+  for (const rawKey of Object.keys(forwardHeaders || {})) {
+    const lk = rawKey.toLowerCase();
+    if (
+      lk === 'authorization' ||
+      lk === 'cookie' ||
+      lk === 'proxy-authorization' ||
+      lk === 'x-api-key' ||
+      lk === 'x-auth-token' ||
+      lk === 'x-csrf-token' ||
+      lk === 'x-xsrf-token'
+    ) {
+      return null;
+    }
+  }
+  if (getHeaderCI(forwardHeaders, 'cache-control').toLowerCase().includes('no-cache')) {
+    return null;
+  }
+  const accept = getHeaderCI(forwardHeaders, 'accept').slice(0, 80);
+  const xrw = getHeaderCI(forwardHeaders, 'x-requested-with').slice(0, 40);
+  const ref = getHeaderCI(forwardHeaders, 'referer').slice(0, 120);
+  return `fetch:${targetUrl}|a=${accept}|x=${xrw}|r=${ref}`;
+}
+
 function schedulePolitePaginationPrefetch(baseUrl, bodyBuffer, contentType, forwardHeaders) {
   const ct = String(contentType || '').toLowerCase();
   if (!ct.includes('html') && !ct.includes('json')) return;
   if (!bodyBuffer || bodyBuffer.length === 0 || bodyBuffer.length > 512 * 1024) return;
+  if (!buildFetchCacheKey(baseUrl, forwardHeaders)) return;
 
   let parsedBase;
   try {
@@ -309,8 +378,8 @@ function schedulePolitePaginationPrefetch(baseUrl, bodyBuffer, contentType, forw
   void (async () => {
     for (const nextUrl of nextUrls) {
       if ((host429CooldownUntil.get(hostKey) || 0) > Date.now()) break;
-      const cacheKey = `fetch:${nextUrl}`;
-      if (responseCache.get(cacheKey) || inFlightPrefetches.has(cacheKey)) continue;
+      const cacheKey = buildFetchCacheKey(nextUrl, forwardHeaders);
+      if (!cacheKey || responseCache.get(cacheKey) || inFlightPrefetches.has(cacheKey)) continue;
       inFlightPrefetches.add(cacheKey);
       try {
         const res = await safeFetchUpstreamBridge(nextUrl, {
@@ -322,7 +391,12 @@ function schedulePolitePaginationPrefetch(baseUrl, bodyBuffer, contentType, forw
           host429CooldownUntil.set(hostKey, Date.now() + HOST_429_COOLDOWN_MS);
           break;
         }
-        if (res.status === 200 && res.setCookies.length === 0 && res.body.length <= 512 * 1024) {
+        if (
+          res.status === 200 &&
+          res.setCookies.length === 0 &&
+          !isBinaryMimeType(res.contentType) &&
+          res.body.length <= 512 * 1024
+        ) {
           responseCache.set(cacheKey, res, res.body.length, HTML_CACHE_TTL_MS);
           serverStats.speculativePrefetches++;
         }
@@ -336,6 +410,31 @@ function schedulePolitePaginationPrefetch(baseUrl, bodyBuffer, contentType, forw
   })();
 }
 
+function parseIpv6Hextets(ip) {
+  let work = ip;
+  // Convert embedded trailing IPv4 (e.g. ::ffff:127.0.0.1 or 0:0:0:0:0:ffff:127.0.0.1) to 2 hextets
+  const lastColon = work.lastIndexOf(':');
+  if (lastColon !== -1 && work.slice(lastColon + 1).includes('.')) {
+    const v4 = work.slice(lastColon + 1);
+    if (!net.isIPv4(v4)) return null;
+    const p = v4.split('.').map(Number);
+    const hi = ((p[0] << 8) | p[1]).toString(16);
+    const lo = ((p[2] << 8) | p[3]).toString(16);
+    work = `${work.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = work.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if ((halves.length === 1 && missing !== 0) || missing < 0) return null;
+  const full = [...left, ...Array(missing).fill('0'), ...right];
+  if (full.length !== 8) return null;
+  const hextets = full.map((h) => parseInt(h, 16));
+  if (hextets.some((n) => Number.isNaN(n) || n < 0 || n > 0xffff)) return null;
+  return hextets;
+}
+
 /**
  * Checks whether an IPv4 or IPv6 address belongs to a private, loopback,
  * link-local, CGNAT, multicast, or unspecified range (SSRF defense).
@@ -343,29 +442,11 @@ function schedulePolitePaginationPrefetch(baseUrl, bodyBuffer, contentType, forw
 export function isPrivateOrReservedIp(rawIp) {
   if (!rawIp) return true;
   let ip = rawIp.trim().toLowerCase();
+  if (ip.startsWith('[') && ip.endsWith(']')) ip = ip.slice(1, -1);
 
   // Strip IPv6 zone ID if present (e.g. fe80::1%eth0)
   const zoneIdx = ip.indexOf('%');
   if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
-
-  // Handle IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
-  if (ip.startsWith('::ffff:')) {
-    const rest = ip.slice(7);
-    if (net.isIPv4(rest)) {
-      return isPrivateOrReservedIp(rest);
-    }
-    // Hex form like ::ffff:7f00:0001
-    const hexParts = rest.split(':');
-    if (hexParts.length === 2) {
-      const hi = parseInt(hexParts[0], 16);
-      const lo = parseInt(hexParts[1], 16);
-      if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
-        const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-        return isPrivateOrReservedIp(v4);
-      }
-    }
-    return true;
-  }
 
   if (net.isIPv4(ip)) {
     const parts = ip.split('.').map(Number);
@@ -388,11 +469,24 @@ export function isPrivateOrReservedIp(rawIp) {
   }
 
   if (net.isIPv6(ip)) {
-    if (ip === '::' || ip === '::1') return true;
-    if (ip.startsWith('fc') || ip.startsWith('fd')) return true; // fc00::/7 ULA
-    if (ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) return true; // fe80::/10
-    if (ip.startsWith('ff')) return true; // multicast
-    if (ip.startsWith('2001:db8:')) return true; // documentation
+    const h = parseIpv6Hextets(ip);
+    if (!h) return true;
+    const allZeroPrefix5 = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
+    // :: (unspecified), ::1 (loopback), ::/96 (IPv4-compatible)
+    if (allZeroPrefix5 && h[5] === 0) {
+      if (h[6] === 0 && (h[7] === 0 || h[7] === 1)) return true;
+      const v4 = `${(h[6] >> 8) & 0xff}.${h[6] & 0xff}.${(h[7] >> 8) & 0xff}.${h[7] & 0xff}`;
+      return isPrivateOrReservedIp(v4);
+    }
+    // ::ffff:0:0/96 (IPv4-mapped — catches both ::ffff:127.0.0.1 and 0:0:0:0:0:ffff:7f00:1)
+    if (allZeroPrefix5 && h[5] === 0xffff) {
+      const v4 = `${(h[6] >> 8) & 0xff}.${h[6] & 0xff}.${(h[7] >> 8) & 0xff}.${h[7] & 0xff}`;
+      return isPrivateOrReservedIp(v4);
+    }
+    if ((h[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if ((h[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((h[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    if (h[0] === 0x2001 && h[1] === 0x0db8) return true; // 2001:db8::/32 documentation
     return false;
   }
 
@@ -403,14 +497,15 @@ export function isPrivateOrReservedIp(rawIp) {
  * Resolves a hostname and returns a verified public IP address, preventing DNS rebinding.
  */
 async function resolveAndValidateHost(hostname) {
-  if (net.isIP(hostname)) {
-    if (isPrivateOrReservedIp(hostname)) {
+  const cleanHost = String(hostname || '').replace(/^\[|\]$/g, '');
+  if (net.isIP(cleanHost)) {
+    if (isPrivateOrReservedIp(cleanHost)) {
       throw new HttpError(403, 'Blocked private or reserved IP address');
     }
-    return { address: hostname, family: net.isIPv6(hostname) ? 6 : 4 };
+    return { address: cleanHost, family: net.isIPv6(cleanHost) ? 6 : 4 };
   }
 
-  const results = await dns.promises.lookup(hostname, { all: true });
+  const results = await dns.promises.lookup(cleanHost, { all: true });
   if (!results || results.length === 0) {
     throw new HttpError(404, 'Origin hostname could not be resolved');
   }
@@ -423,9 +518,10 @@ async function resolveAndValidateHost(hostname) {
 }
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, meta = null) {
     super(message);
     this.status = status;
+    this.meta = meta;
   }
 }
 
@@ -484,9 +580,18 @@ export function detectImageMagic(buf) {
   return null;
 }
 
-export function validateUpstreamResponseCompleteness(complete, contentLengthHeader, actualBytes, method = 'GET') {
+export function validateUpstreamResponseCompleteness(
+  complete,
+  contentLengthHeader,
+  actualBytes,
+  method = 'GET',
+  statusCode = 200,
+) {
   if (!complete) {
     return 'Upstream response stream terminated prematurely';
+  }
+  if (statusCode === 204 || statusCode === 304) {
+    return null;
   }
   const expectedLen = Number(contentLengthHeader || 0);
   if (String(method || 'GET').toUpperCase() !== 'HEAD' && expectedLen > 0 && actualBytes !== expectedLen) {
@@ -587,7 +692,16 @@ async function safeFetchImageBuffer(targetUrl, { referer, userAgent } = {}) {
         if (status < 200 || status >= 300) {
           res.resume();
           if (status === 429) serverStats.rateLimit429Count++;
-          return doneReject(new HttpError(status === 403 || status === 429 ? status : 502, `Upstream returned HTTP ${status}`));
+          const serverHdr = String(res.headers['server'] || '').toLowerCase();
+          const cfRay = Boolean(res.headers['cf-ray'] || res.headers['cf-mitigated']);
+          const isCfChallenge = (status === 403 || status === 503) && (cfRay || serverHdr.includes('cloudflare'));
+          const mappedStatus = [403, 404, 410, 429].includes(status) ? status : 502;
+          return doneReject(
+            new HttpError(mappedStatus, `Upstream returned HTTP ${status}`, {
+              upstreamStatus: status,
+              isCfChallenge,
+            }),
+          );
         }
 
         const contentLen = Number(res.headers['content-length'] || 0);
@@ -625,7 +739,19 @@ async function safeFetchImageBuffer(targetUrl, { referer, userAgent } = {}) {
           }
           const magic = detectImageMagic(buffer);
           if (!magic) {
-            return doneReject(new HttpError(502, 'Upstream response is not a valid raster image (possible HTML/CF challenge)'));
+            const headText = buffer.subarray(0, 512).toString('utf8').toLowerCase();
+            const isCfChallenge =
+              Boolean(res.headers['cf-ray'] || res.headers['cf-mitigated']) ||
+              headText.includes('cloudflare') ||
+              headText.includes('cf-browser-verification') ||
+              headText.includes('challenge-platform');
+            return doneReject(
+              new HttpError(
+                isCfChallenge ? 403 : 502,
+                'Upstream response is not a valid raster image (possible HTML/CF challenge)',
+                { upstreamStatus: status, isCfChallenge },
+              ),
+            );
           }
           doneResolve({ buffer, magic, upstreamStatus: status });
         });
@@ -656,7 +782,7 @@ function checkAuth(req, parsedUrl) {
   if (!PROXY_KEY) return true;
   const headerKey = (req.headers['x-proxy-key'] || '').toString().trim();
   const queryKey = (parsedUrl.searchParams.get('key') || '').trim();
-  return headerKey === PROXY_KEY || queryKey === PROXY_KEY;
+  return timingSafeEqualStr(headerKey, PROXY_KEY) || timingSafeEqualStr(queryKey, PROXY_KEY);
 }
 
 const BLOCKED_FORWARD_HEADERS = new Set([
@@ -729,19 +855,67 @@ export function parseForwardedHeaders(encodedHeader, fallbackRef, fallbackUa, fa
 
 async function decompressUpstreamBody(buffer, contentEncoding) {
   const enc = String(contentEncoding || '').toLowerCase().trim();
-  if (!enc || buffer.length === 0) return buffer;
+  if (!enc || enc === 'identity' || buffer.length === 0) return buffer;
   const opts = { maxOutputLength: MAX_FETCH_BYTES };
   try {
     if (enc.includes('br')) return await brotliDecompressAsync(buffer, opts);
     if (enc.includes('gzip')) return await gunzipAsync(buffer, opts);
-    if (enc.includes('deflate')) return await inflateAsync(buffer, opts);
+    if (enc.includes('deflate')) {
+      try {
+        return await inflateAsync(buffer, opts);
+      } catch (deflateErr) {
+        if (deflateErr && deflateErr.code === 'ERR_BUFFER_TOO_LARGE') throw deflateErr;
+        return await inflateRawAsync(buffer, opts);
+      }
+    }
   } catch (err) {
     if (err && err.code === 'ERR_BUFFER_TOO_LARGE') {
       throw new HttpError(413, 'Decompressed upstream body exceeds size cap');
     }
-    return buffer;
+    throw new HttpError(502, `Upstream ${enc} decompression failed`);
   }
   return buffer;
+}
+
+export function mergeSameOriginRedirectCookies(headersObj, setCookieList) {
+  if (!Array.isArray(setCookieList) || setCookieList.length === 0) return headersObj;
+  const next = { ...headersObj };
+  const jar = new Map();
+  for (const key of Object.keys(next)) {
+    if (key.toLowerCase() === 'cookie') {
+      const existing = String(next[key] || '');
+      for (const pair of existing.split(';')) {
+        const eq = pair.indexOf('=');
+        if (eq > 0) {
+          const name = pair.slice(0, eq).trim();
+          const val = pair.slice(eq + 1).trim();
+          if (name) jar.set(name, val);
+        }
+      }
+      delete next[key];
+    }
+  }
+  for (const rawCookie of setCookieList) {
+    const parts = String(rawCookie || '').split(';');
+    const first = parts[0] || '';
+    const eq = first.indexOf('=');
+    if (eq <= 0) continue;
+    const name = first.slice(0, eq).trim();
+    const val = first.slice(eq + 1).trim();
+    if (!name) continue;
+    const expired = parts.slice(1).some((attr) => {
+      const a = attr.trim().toLowerCase();
+      return a === 'max-age=0' || a.startsWith('max-age=-');
+    });
+    if (expired) jar.delete(name);
+    else jar.set(name, val);
+  }
+  if (jar.size > 0) {
+    next['Cookie'] = Array.from(jar.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+  }
+  return next;
 }
 
 function readRawBody(req, maxBytes = 2 * 1024 * 1024) {
@@ -784,7 +958,11 @@ async function safeFetchUpstreamBridge(
     const transport = isHttps ? https : http;
 
     const reqHeaders = { ...currentHeaders };
-    const hasBodyMethod = currentMethod === 'POST' || currentMethod === 'PUT' || currentMethod === 'PATCH';
+    const hasBodyMethod =
+      currentMethod === 'POST' ||
+      currentMethod === 'PUT' ||
+      currentMethod === 'PATCH' ||
+      (currentMethod === 'DELETE' && Boolean(currentBody && currentBody.length > 0));
     if (hasBodyMethod) {
       // Always include Content-Length (including "0" for empty Madara POST /ajax/chapters/ calls)
       // so strict Nginx/Cloudflare/WordPress servers never reject with HTTP 400/411!
@@ -814,10 +992,13 @@ async function safeFetchUpstreamBridge(
           host429CooldownUntil.set(parsed.hostname.toLowerCase(), Date.now() + HOST_429_COOLDOWN_MS);
         }
         const rawSetCookie = res.headers['set-cookie'];
-        if (Array.isArray(rawSetCookie)) {
-          collectedCookies.push(...rawSetCookie);
-        } else if (typeof rawSetCookie === 'string') {
-          collectedCookies.push(rawSetCookie);
+        const hopCookies = Array.isArray(rawSetCookie)
+          ? rawSetCookie
+          : typeof rawSetCookie === 'string'
+            ? [rawSetCookie]
+            : [];
+        for (const c of hopCookies) {
+          collectedCookies.push({ origin: parsed.origin, raw: c });
         }
 
         if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
@@ -830,7 +1011,9 @@ async function safeFetchUpstreamBridge(
           }
           const sameOrigin = new URL(nextUrl).origin === parsed.origin;
           const convertToGet = status === 301 || status === 302 || status === 303;
-          let nextHeaders = sameOrigin ? { ...reqHeaders } : stripSensitiveCrossOriginHeaders(reqHeaders);
+          let nextHeaders = sameOrigin
+            ? mergeSameOriginRedirectCookies(reqHeaders, hopCookies)
+            : stripSensitiveCrossOriginHeaders(reqHeaders);
           if (convertToGet) {
             delete nextHeaders['Content-Type'];
             delete nextHeaders['content-type'];
@@ -867,17 +1050,22 @@ async function safeFetchUpstreamBridge(
             res.headers['content-length'],
             rawBody.length,
             currentMethod,
+            status,
           );
           if (completenessErr) {
             return reject(new HttpError(502, completenessErr));
           }
+          const finalOrigin = parsed.origin;
+          const scopedCookies = collectedCookies
+            .filter((entry) => (typeof entry === 'string' ? true : entry.origin === finalOrigin))
+            .map((entry) => (typeof entry === 'string' ? entry : entry.raw));
           resolve({
             status,
             contentType: res.headers['content-type'] || 'text/html; charset=utf-8',
             rawBody,
             contentEncoding: res.headers['content-encoding'],
             finalUrl: parsed.toString(),
-            setCookies: collectedCookies,
+            setCookies: scopedCookies,
           });
         });
 
@@ -972,7 +1160,7 @@ export function checkKorotomiUpdateAuth(req, parsedUrl) {
   )
     .toString()
     .trim();
-  return timingSafeEqualStr(supplied, KOROTOMI_UPDATE_KEY);
+  return KOROTOMI_UPDATE_KEYS.some((validKey) => timingSafeEqualStr(supplied, validKey));
 }
 
 export function sanitizeKorotomiReleases(rawReleases, publicOrigin, updateKey) {
@@ -1095,25 +1283,36 @@ async function handleKorotomiUpdateRequest(req, res, parsedUrl, path) {
     return;
   }
 
-  const proto = (req.headers['x-forwarded-proto'] || 'https').toString().split(',')[0].trim();
-  const host = (req.headers['x-forwarded-host'] || req.headers.host || 'komikku-smart-proxy.onrender.com')
-    .toString()
-    .split(',')[0]
-    .trim();
-  const publicOrigin = `${proto}://${host}`;
+  const publicOrigin =
+    PUBLIC_BASE_URL ||
+    (() => {
+      const proto = (req.headers['x-forwarded-proto'] || 'https').toString().split(',')[0].trim();
+      const host = (req.headers['x-forwarded-host'] || req.headers.host || 'komikku-smart-proxy.onrender.com')
+        .toString()
+        .split(',')[0]
+        .trim();
+      return `${proto}://${host}`;
+    })();
   const suppliedKey = (req.headers['x-korotomi-update-key'] || parsedUrl.searchParams.get('k') || '')
     .toString()
     .trim();
 
   if (path === '/korotomi-update/releases' || path === '/korotomi-update/latest') {
     try {
-      const forceRefresh = parsedUrl.searchParams.get('refresh') === '1';
-      let rawReleases = !forceRefresh && releaseCacheEntry.data && Date.now() < releaseCacheEntry.expiresAt
+      const now = Date.now();
+      const wantsRefresh = parsedUrl.searchParams.get('refresh') === '1';
+      const allowForceRefresh =
+        wantsRefresh && now - releaseCacheEntry.lastForcedRefreshAt >= RELEASE_REFRESH_COOLDOWN_MS;
+      let rawReleases = !allowForceRefresh && releaseCacheEntry.data && now < releaseCacheEntry.expiresAt
         ? releaseCacheEntry.data
         : null;
       if (!rawReleases) {
         rawReleases = await fetchGithubApiJson(`/repos/${KOROTOMI_RELEASE_REPO}/releases?per_page=10`);
-        releaseCacheEntry = { data: rawReleases, expiresAt: Date.now() + RELEASE_CACHE_TTL_MS };
+        releaseCacheEntry = {
+          data: rawReleases,
+          expiresAt: Date.now() + RELEASE_CACHE_TTL_MS,
+          lastForcedRefreshAt: allowForceRefresh ? Date.now() : releaseCacheEntry.lastForcedRefreshAt,
+        };
       }
       const releases = sanitizeKorotomiReleases(rawReleases, publicOrigin, suppliedKey);
       if (path === '/korotomi-update/latest') {
@@ -1153,6 +1352,13 @@ async function handleKorotomiUpdateRequest(req, res, parsedUrl, path) {
         return;
       }
 
+      if (inflightApkStreamCount >= MAX_CONCURRENT_APK_STREAMS) {
+        res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '10' });
+        res.end(JSON.stringify({ error: 'Too many concurrent APK streams; retry shortly' }));
+        return;
+      }
+      inflightApkStreamCount++;
+      try {
       const cdnParsed = new URL(signedUrl);
       const upstreamHeaders = { 'User-Agent': 'Korotomi-Update-Gateway/1.0' };
       if (req.headers.range) {
@@ -1229,6 +1435,9 @@ async function handleKorotomiUpdateRequest(req, res, parsedUrl, path) {
         cdnReq.on('error', (err) => doneReject(new HttpError(502, err.message)));
         cdnReq.end();
       });
+      } finally {
+        inflightApkStreamCount = Math.max(0, inflightApkStreamCount - 1);
+      }
     } catch (err) {
       if (!res.headersSent) {
         const status = err instanceof HttpError ? err.status : 502;
@@ -1282,9 +1491,17 @@ async function handleRequestInner(req, res, parsedUrl) {
   if (req.method === 'GET' && path === '/health') {
     const wantsAuthVerify =
       parsedUrl.searchParams.get('verify') === '1' || Boolean(req.headers['x-proxy-key']);
-    if (wantsAuthVerify && !checkAuth(req, parsedUrl)) {
+    const isAuthenticated = checkAuth(req, parsedUrl);
+    if (wantsAuthVerify && !isAuthenticated) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Invalid proxy key' }));
+      return;
+    }
+
+    // Hide internal RSS/cache/telemetry stats from unauthenticated /health probes when PROXY_KEY is active
+    if (PROXY_KEY && !isAuthenticated) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', authRequired: true }));
       return;
     }
 
@@ -1381,7 +1598,8 @@ async function handleRequestInner(req, res, parsedUrl) {
       const targetMethod = (req.headers['x-target-method'] || parsedUrl.searchParams.get('method') || 'GET')
         .toString()
         .toUpperCase();
-      const isBodyMethod = targetMethod === 'POST' || targetMethod === 'PUT' || targetMethod === 'PATCH';
+      const isBodyMethod =
+        targetMethod === 'POST' || targetMethod === 'PUT' || targetMethod === 'PATCH' || targetMethod === 'DELETE';
       const forwardHeaders = parseForwardedHeaders(
         req.headers['x-target-headers'],
         parsedUrl.searchParams.get('ref') || req.headers['x-target-referer'],
@@ -1390,14 +1608,7 @@ async function handleRequestInner(req, res, parsedUrl) {
       );
       const reqBody = req.method === 'POST' ? await readRawBody(req) : null;
       const clientAcceptsGzip = String(req.headers['accept-encoding'] || '').includes('gzip');
-      const hasAuthHeader = Object.keys(forwardHeaders).some((k) => {
-        const lk = k.toLowerCase();
-        return lk === 'authorization' || lk === 'cookie' || lk === 'proxy-authorization';
-      });
-      const noCacheReq =
-        String(forwardHeaders['Cache-Control'] || forwardHeaders['cache-control'] || '').includes('no-cache') ||
-        hasAuthHeader;
-      const fetchCacheKey = targetMethod === 'GET' && !noCacheReq ? `fetch:${targetUrl}` : null;
+      const fetchCacheKey = targetMethod === 'GET' ? buildFetchCacheKey(targetUrl, forwardHeaders) : null;
 
       let upstream = fetchCacheKey ? responseCache.get(fetchCacheKey) : null;
       let cacheStatus = 'MISS';
@@ -1414,6 +1625,7 @@ async function handleRequestInner(req, res, parsedUrl) {
           fetchCacheKey &&
           upstream.status === 200 &&
           upstream.setCookies.length === 0 &&
+          !isBinaryMimeType(upstream.contentType) &&
           upstream.body.length <= 512 * 1024
         ) {
           responseCache.set(fetchCacheKey, upstream, upstream.body.length, HTML_CACHE_TTL_MS);
@@ -1421,7 +1633,8 @@ async function handleRequestInner(req, res, parsedUrl) {
         }
       }
 
-      const shouldGzip = clientAcceptsGzip && upstream.body.length > 512;
+      // Never gzip already-compressed binary media (preserves exact Content-Length on Android + saves CPU!)
+      const shouldGzip = clientAcceptsGzip && !isBinaryMimeType(upstream.contentType) && upstream.body.length > 512;
       const outBody = shouldGzip ? await gzipAsync(upstream.body) : upstream.body;
 
       serverStats.requestsSuccess++;
@@ -1474,7 +1687,8 @@ async function handleRequestInner(req, res, parsedUrl) {
       const fmtParam = parsedUrl.searchParams.get('fmt');
       const wantTr = parseBoolFlag(parsedUrl.searchParams.get('tr'), false);
       const targetLang = (parsedUrl.searchParams.get('tl') || 'ar').trim() || 'ar';
-      const isCoverRequest = !wantTr && Number(wParam) > 0 && Number(wParam) <= 480;
+      const noCacheFlag = parseBoolFlag(parsedUrl.searchParams.get('nocache'), false);
+      const isCoverRequest = !wantTr && !noCacheFlag && Number(wParam) > 0 && Number(wParam) <= 480;
       const coverCacheKey = isCoverRequest
         ? `cover:${targetUrl}|${wParam}|${qParam}|${jpgParam}|${bwParam}|${fmtParam}`
         : null;
@@ -1493,22 +1707,36 @@ async function handleRequestInner(req, res, parsedUrl) {
         }
       }
 
-      const { buffer: origBuf, magic } = await safeFetchImageBuffer(targetUrl, { referer, userAgent });
-      const result = await withSharpSlot(() =>
-        compressImageBuffer(origBuf, magic, {
-          w: wParam,
-          q: qParam,
-          jpg: jpgParam,
-          bw: bwParam,
-          fmt: fmtParam,
-          trim: parsedUrl.searchParams.get('trim'),
-          autobw: parsedUrl.searchParams.get('autobw'),
-          adaptive: parsedUrl.searchParams.get('adaptive'),
-          onPreQuantized: wantTr
-            ? (rawPixels, info) => translateRawImageWithLens(rawPixels, info, { targetLang })
-            : null,
-        }),
-      );
+      if (inflightCompressCount >= MAX_INFLIGHT_COMPRESS) {
+        res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '3' });
+        res.end(JSON.stringify({ error: 'Proxy busy; retry shortly' }));
+        return;
+      }
+
+      inflightCompressCount++;
+      let origBuf;
+      let result;
+      try {
+        const fetched = await safeFetchImageBuffer(targetUrl, { referer, userAgent });
+        origBuf = fetched.buffer;
+        result = await withSharpSlot(() =>
+          compressImageBuffer(origBuf, fetched.magic, {
+            w: wParam,
+            q: qParam,
+            jpg: jpgParam,
+            bw: bwParam,
+            fmt: fmtParam,
+            trim: parsedUrl.searchParams.get('trim'),
+            autobw: parsedUrl.searchParams.get('autobw'),
+            adaptive: parsedUrl.searchParams.get('adaptive'),
+            onPreQuantized: wantTr
+              ? (rawPixels, info, signal) => translateRawImageWithLens(rawPixels, info, { targetLang, signal })
+              : null,
+          }),
+        );
+      } finally {
+        inflightCompressCount = Math.max(0, inflightCompressCount - 1);
+      }
 
       const saved = Math.max(0, origBuf.length - result.buffer.length);
       serverStats.requestsSuccess++;
@@ -1537,7 +1765,9 @@ async function handleRequestInner(req, res, parsedUrl) {
         headers['X-Proxy-Bypass'] = result.tierLabel;
       }
 
-      if (wantTr && result.translation) {
+      if (wantTr && result.translationSkippedTooTall) {
+        headers['X-Translation-Status'] = 'skipped-too-tall';
+      } else if (wantTr && result.translation) {
         serverStats.translationsTotal++;
         const trStatus = result.translation.status || 'error';
         headers['X-Translation-Status'] = trStatus;
@@ -1566,7 +1796,14 @@ async function handleRequestInner(req, res, parsedUrl) {
     } catch (err) {
       serverStats.requestsFailed++;
       const status = err instanceof HttpError ? err.status : 502;
-      res.writeHead(status, { 'Content-Type': 'application/json' });
+      const errHeaders = { 'Content-Type': 'application/json' };
+      if (err instanceof HttpError && err.meta?.upstreamStatus) {
+        errHeaders['X-Upstream-Status'] = String(err.meta.upstreamStatus);
+      }
+      if (err instanceof HttpError && err.meta?.isCfChallenge) {
+        errHeaders['X-Upstream-Challenge'] = 'cf';
+      }
+      res.writeHead(status, errHeaders);
       res.end(JSON.stringify({ error: err.message || 'Proxy compression failed' }));
     }
     return;
@@ -1575,6 +1812,12 @@ async function handleRequestInner(req, res, parsedUrl) {
   // Streaming Turbo-CBZ chapter bundler endpoint (O(1) RAM per page for 512MB Render Free)
   if (req.method === 'POST' && path === '/chapter-bundle') {
     serverStats.requestsTotal++;
+    if (inflightBundleCount >= MAX_CONCURRENT_BUNDLES) {
+      res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '5' });
+      res.end(JSON.stringify({ error: 'Another chapter bundle is in progress; retry shortly' }));
+      return;
+    }
+    inflightBundleCount++;
     try {
       const body = await readJsonBody(req);
       const pages = Array.isArray(body?.pages) ? body.pages : [];
@@ -1604,6 +1847,7 @@ async function handleRequestInner(req, res, parsedUrl) {
 
       let archive = null;
       let archiveDone = null;
+      let appendChain = Promise.resolve();
       const ensureArchiveStarted = () => {
         if (archive) return;
         res.writeHead(200, {
@@ -1624,6 +1868,79 @@ async function handleRequestInner(req, res, parsedUrl) {
         });
         // Prevent unhandled rejection if client aborts before archiveDone is awaited
         archiveDone.catch(() => {});
+      };
+
+      // Serialized backpressure helper: waits for archiver to emit matching 'entry' AND honors res.writableNeedDrain
+      const appendWithBackpressure = (buf, opts) => {
+        const task = appendChain.then(async () => {
+          if (clientAborted || !archive) return;
+          await new Promise((resolve, reject) => {
+            let done = false;
+            const cleanup = () => {
+              archive.off('entry', onEntry);
+              archive.off('error', onErr);
+              if (typeof res.off === 'function') {
+                res.off('close', onAbort);
+                res.off('error', onErr);
+              }
+            };
+            const finish = (err) => {
+              if (done) return;
+              done = true;
+              cleanup();
+              if (err) reject(err);
+              else resolve();
+            };
+            const onEntry = (entryData) => {
+              if (entryData?.name === opts.name) finish();
+            };
+            const onAbort = () => finish();
+            const onErr = (err) => finish(err);
+            archive.on('entry', onEntry);
+            archive.on('error', onErr);
+            if (typeof res.on === 'function') {
+              res.on('close', onAbort);
+              res.on('error', onErr);
+            }
+            archive.append(buf, opts);
+          });
+          if (
+            !clientAborted &&
+            !res.destroyed &&
+            res.writableNeedDrain === true &&
+            typeof res.once === 'function'
+          ) {
+            await new Promise((resolve, reject) => {
+              let done = false;
+              const cleanup = () => {
+                if (typeof res.off === 'function') {
+                  res.off('drain', onDrain);
+                  res.off('close', onDrain);
+                  res.off('error', onErr);
+                }
+                archive?.off('error', onErr);
+              };
+              const onDrain = () => {
+                if (done) return;
+                done = true;
+                cleanup();
+                resolve();
+              };
+              const onErr = (err) => {
+                if (done) return;
+                done = true;
+                cleanup();
+                reject(err);
+              };
+              res.once('drain', onDrain);
+              res.once('close', onDrain);
+              res.once('error', onErr);
+              archive?.once('error', onErr);
+            });
+          }
+        });
+        appendChain = task.catch(() => {});
+        return task;
       };
 
       try {
@@ -1659,8 +1976,9 @@ async function handleRequestInner(req, res, parsedUrl) {
             ensureArchiveStarted();
             let sliceBytes = 0;
             for (const s of slices) {
+              if (clientAborted) break;
               sliceBytes += s.buffer.length;
-              archive.append(s.buffer, { name: s.filename });
+              await appendWithBackpressure(s.buffer, { name: s.filename });
               filesPacked++;
               if (wantTranslate && s.translation) {
                 serverStats.translationsTotal++;
@@ -1673,7 +1991,7 @@ async function handleRequestInner(req, res, parsedUrl) {
                     trSucceeded++;
                     serverStats.translationsSuccess++;
                   }
-                  archive.append(Buffer.from(JSON.stringify(s.translation), 'utf8'), {
+                  await appendWithBackpressure(Buffer.from(JSON.stringify(s.translation), 'utf8'), {
                     name: `_tr/${s.filename}.json`,
                   });
                 } else {
@@ -1717,17 +2035,20 @@ async function handleRequestInner(req, res, parsedUrl) {
           }
           return;
         } else {
-          archive.append(
-            JSON.stringify({
-              originalBytes: origTotal,
-              compressedBytes: compTotal,
-              savedBytes: Math.max(0, origTotal - compTotal),
-              succeededPages,
-              succeededCount: filesPacked,
-              pageSlices,
-              failedPages,
-              ...(wantTranslate ? { trSucceeded, trArabicSkipped, trFailed } : {}),
-            }),
+          await appendWithBackpressure(
+            Buffer.from(
+              JSON.stringify({
+                originalBytes: origTotal,
+                compressedBytes: compTotal,
+                savedBytes: Math.max(0, origTotal - compTotal),
+                succeededPages,
+                succeededCount: filesPacked,
+                pageSlices,
+                failedPages,
+                ...(wantTranslate ? { trSucceeded, trArabicSkipped, trFailed } : {}),
+              }),
+              'utf8',
+            ),
             { name: '_bundle_meta.json' },
           );
           await archive.finalize();
@@ -1754,6 +2075,8 @@ async function handleRequestInner(req, res, parsedUrl) {
         // Destroy socket on mid-bundle error so client NEVER mistakes a truncated ZIP for clean EOF
         res.destroy(err instanceof Error ? err : new Error('Chapter bundle stream interrupted'));
       }
+    } finally {
+      inflightBundleCount = Math.max(0, inflightBundleCount - 1);
     }
     return;
   }

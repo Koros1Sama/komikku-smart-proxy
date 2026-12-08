@@ -37,21 +37,60 @@ const lensHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 16, maxFreeS
 
 let lensActive = 0;
 const lensWaiters = [];
-function withLensSlot(fn) {
+function withLensSlot(fn, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('Google Lens request aborted'));
+  }
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      const idx = lensWaiters.indexOf(start);
+      if (idx !== -1) {
+        lensWaiters.splice(idx, 1);
+        settled = true;
+        reject(new Error('Google Lens request aborted while queued'));
+      }
+    };
     const start = () => {
+      if (settled) return;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (signal?.aborted) {
+        settled = true;
+        reject(new Error('Google Lens request aborted'));
+        const next = lensWaiters.shift();
+        if (next) next();
+        return;
+      }
       lensActive++;
       Promise.resolve()
         .then(fn)
-        .then(resolve, reject)
+        .then(
+          (val) => {
+            if (!settled) {
+              settled = true;
+              resolve(val);
+            }
+          },
+          (err) => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          },
+        )
         .finally(() => {
           lensActive--;
           const next = lensWaiters.shift();
           if (next) next();
         });
     };
-    if (lensActive < LENS_MAX_CONCURRENT) start();
-    else lensWaiters.push(start);
+    if (lensActive < LENS_MAX_CONCURRENT) {
+      start();
+    } else {
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      lensWaiters.push(start);
+    }
   });
 }
 
@@ -294,7 +333,10 @@ export async function prepareLensJpegFromRaw(rawPixels, info) {
   return { jpegBuffer, width: targetW, height: targetH };
 }
 
-function postLensOnce(endpoint, apiKey, payloadBuf, timeoutMs) {
+function postLensOnce(endpoint, apiKey, payloadBuf, timeoutMs, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('Google Lens request aborted'));
+  }
   return new Promise((resolve, reject) => {
     const parsed = new URL(endpoint);
     const isHttps = parsed.protocol === 'https:';
@@ -307,6 +349,7 @@ function postLensOnce(endpoint, apiKey, payloadBuf, timeoutMs) {
         path: `${parsed.pathname}${parsed.search}`,
         method: 'POST',
         timeout: timeoutMs,
+        signal,
         agent: isHttps ? lensHttpsAgent : lensHttpAgent,
         headers: {
           'Content-Type': 'application/x-protobuf',
@@ -351,20 +394,38 @@ function postLensOnce(endpoint, apiKey, payloadBuf, timeoutMs) {
   });
 }
 
+function abortableDelay(ms, signal) {
+  if (signal?.aborted) return Promise.reject(new Error('Google Lens request aborted'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Google Lens request aborted'));
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function sendLensRequestWithRetry(payloadBuf, opts = {}) {
   const endpoint = (opts.endpoint || process.env.LENS_ENDPOINT || DEFAULT_LENS_ENDPOINT).trim();
   const apiKey = (opts.apiKey || process.env.LENS_API_KEY || DEFAULT_LENS_API_KEY).trim();
   const timeoutMs = Number(opts.timeoutMs || LENS_TIMEOUT_MS);
   const maxRetries = opts.maxRetries ?? LENS_MAX_RETRIES;
+  const signal = opts.signal;
 
   let lastErr = null;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (signal?.aborted) throw new Error('Google Lens request aborted');
     if (attempt > 0) {
       const delayMs = Math.min(4000, 400 * Math.pow(2, attempt - 1)) * (0.6 + 0.4 * Math.random());
-      await new Promise((r) => setTimeout(r, delayMs));
+      await abortableDelay(delayMs, signal);
     }
     try {
-      const res = await postLensOnce(endpoint, apiKey, payloadBuf, timeoutMs);
+      const res = await postLensOnce(endpoint, apiKey, payloadBuf, timeoutMs, signal);
       if (res.status >= 200 && res.status < 300) {
         return res.body;
       }
@@ -374,6 +435,7 @@ async function sendLensRequestWithRetry(payloadBuf, opts = {}) {
       }
     } catch (err) {
       lastErr = err;
+      if (signal?.aborted) throw err;
     }
   }
   throw lastErr || new Error('Google Lens request failed');
@@ -512,8 +574,11 @@ export function buildOverlayFromLensResponse(decoded, rawPixels, info, targetLan
  */
 export async function translateRawImageWithLens(rawPixels, info, opts = {}) {
   const targetLang = String(opts.targetLang || 'ar').trim() || 'ar';
+  const signal = opts.signal;
   try {
+    if (signal?.aborted) throw new Error('Google Lens request aborted');
     const { jpegBuffer, width, height } = await prepareLensJpegFromRaw(rawPixels, info);
+    if (signal?.aborted) throw new Error('Google Lens request aborted');
     const reqPayload = encodeLensTranslateRequest({
       imageBytes: jpegBuffer,
       width,
@@ -521,7 +586,8 @@ export async function translateRawImageWithLens(rawPixels, info, opts = {}) {
       targetLanguage: targetLang,
       sourceLanguage: opts.sourceLang || '',
     });
-    const respBytes = await withLensSlot(() => sendLensRequestWithRetry(reqPayload, opts));
+    const respBytes = await withLensSlot(() => sendLensRequestWithRetry(reqPayload, opts), signal);
+    if (signal?.aborted) throw new Error('Google Lens request aborted');
     const decoded = decodeLensTranslateResponse(respBytes);
     return buildOverlayFromLensResponse(decoded, rawPixels, info, targetLang);
   } catch (err) {

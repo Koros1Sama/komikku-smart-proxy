@@ -1,0 +1,50 @@
+name: CI Smart Proxy & Docker Smoke
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'server.js'
+      - 'pipeline.js'
+      - 'lens-translator.js'
+      - 'lens-proto.js'
+      - 'Dockerfile'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'test.mjs'
+      - '.github/workflows/ci-smart-proxy.yml'
+  pull_request:
+    paths:
+      - 'server.js'
+      - 'pipeline.js'
+      - 'lens-translator.js'
+      - 'lens-proto.js'
+      - 'Dockerfile'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'test.mjs'
+  workflow_dispatch:
+
+jobs:
+  test-and-docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Run Proxy Unit Tests
+        run: npm test
+
+      - name: Docker Build & Boot Smoke Check
+        run: |
+          docker build -t komikku-smart-proxy:ci .
+          docker run --rm -e NODE_ENV=test komikku-smart-proxy:ci node -e "import('./server.js').then(() => console.log('Docker boot smoke OK'))"

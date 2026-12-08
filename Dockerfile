@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
-COPY server.js pipeline.js ./
+COPY server.js pipeline.js lens-translator.js lens-proto.js ./
 
 # Constrain glibc memory arenas on 512MB Render Free containers
 ENV MALLOC_ARENA_MAX=2

@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
 import { PassThrough, Readable } from 'node:stream';
 import sharp from 'sharp';
@@ -18,6 +19,8 @@ import {
   handleRequest,
   validateUpstreamResponseCompleteness,
   computeBundleDigitCount,
+  buildFetchCacheKey,
+  mergeSameOriginRedirectCookies,
 } from './server.js';
 import {
   analyzePageContent,
@@ -768,5 +771,73 @@ describe('2-Hop Relays SSRF & server.js resilience (v1.17.0 audit fixes)', () =>
       end() {},
     });
     assert.equal(status, 400);
+  });
+});
+
+describe('Phase 1A Audit Hardening (Dockerfile, IPv6 SSRF, /fetch cache/cookies, Alpha & AbortSignal)', () => {
+  it('Dockerfile copies lens-translator.js and lens-proto.js so Docker boots cleanly', () => {
+    const dockerfile = fs.readFileSync(new URL('./Dockerfile', import.meta.url), 'utf8');
+    assert.ok(dockerfile.includes('lens-translator.js'), 'Dockerfile must COPY lens-translator.js');
+    assert.ok(dockerfile.includes('lens-proto.js'), 'Dockerfile must COPY lens-proto.js');
+  });
+
+  it('blocks non-canonical IPv6 loopback, bracketed IPv6, and expanded IPv4-mapped SSRF', () => {
+    assert.equal(isPrivateOrReservedIp('0:0:0:0:0:0:0:1'), true);
+    assert.equal(isPrivateOrReservedIp('0000::1'), true);
+    assert.equal(isPrivateOrReservedIp('[::1]'), true);
+    assert.equal(isPrivateOrReservedIp('0:0:0:0:0:ffff:127.0.0.1'), true);
+    assert.equal(isPrivateOrReservedIp('0:0:0:0:0:ffff:7f00:0001'), true);
+    assert.equal(isPrivateOrReservedIp('::127.0.0.1'), true);
+    assert.equal(isPrivateOrReservedIp('2606:4700:4700::1111'), false);
+  });
+
+  it('builds header-aware /fetch cache keys, merges same-origin redirect cookies cleanly, and exempts 304/204', () => {
+    const htmlKey = buildFetchCacheKey('https://example.com/a', { Accept: 'text/html' });
+    const jsonKey = buildFetchCacheKey('https://example.com/a', { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' });
+    assert.ok(htmlKey && jsonKey && htmlKey !== jsonKey);
+    assert.equal(buildFetchCacheKey('https://example.com/a', { Cookie: 'sid=1' }), null);
+    assert.equal(buildFetchCacheKey('https://example.com/a', { 'X-CSRF-Token': 'abc' }), null);
+
+    const merged = mergeSameOriginRedirectCookies(
+      { cookie: 'sid=old; keep=1', Accept: 'text/html' },
+      ['sid=new; Path=/; HttpOnly', 'keep=x; Max-Age=0'],
+    );
+    assert.equal(merged.cookie, undefined);
+    assert.equal(merged.Cookie, 'sid=new');
+
+    assert.equal(validateUpstreamResponseCompleteness(true, '1234', 0, 'GET', 304), null);
+    assert.equal(validateUpstreamResponseCompleteness(true, '1234', 0, 'GET', 204), null);
+  });
+
+  it('flattens transparent RGBA manga PNG onto white (not black) and respects AbortSignal in Lens', async () => {
+    // 200x200 RGBA PNG: top half fully transparent (r=g=b=0, a=0), bottom half noisy opaque art so JPEG compresses smaller than PNG
+    const rgba = Buffer.alloc(200 * 200 * 4, 0);
+    let seed = 1337;
+    for (let y = 100; y < 200; y++) {
+      for (let x = 0; x < 200; x++) {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        const off = (y * 200 + x) * 4;
+        rgba[off] = (seed >>> 16) & 0xff;
+        rgba[off + 1] = (seed >>> 8) & 0xff;
+        rgba[off + 2] = seed & 0xff;
+        rgba[off + 3] = 255;
+      }
+    }
+    const png = await sharp(rgba, { raw: { width: 200, height: 200, channels: 4 } }).png().toBuffer();
+    const analysis = await analyzePageContent(png);
+    assert.ok(analysis.p98 >= 245, `Transparent PNG must flatten to white, got p98=${analysis.p98}`);
+    const comp = await compressImageBuffer(png, 'png', { w: 200, q: 70, fmt: 'jpg', trim: false });
+    assert.equal(comp.bypassed, false, 'Noisy RGBA PNG must compress smaller as JPEG');
+    const decoded = await sharp(comp.buffer).raw().toBuffer();
+    assert.ok(decoded[0] >= 240, `Top transparent row must flatten to white (>=240), got ${decoded[0]}`);
+
+    const ac = new AbortController();
+    ac.abort();
+    const aborted = await translateRawImageWithLens(
+      Buffer.alloc(32 * 32 * 3, 255),
+      { width: 32, height: 32, channels: 3 },
+      { signal: ac.signal },
+    );
+    assert.equal(aborted.status, 'error');
   });
 });

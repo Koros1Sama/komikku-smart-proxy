@@ -10,3 +10,7 @@ services:
         value: 7860
       - key: PROXY_KEY
         generateValue: true
+      - key: KOROTOMI_UPDATE_KEY
+        sync: false
+      - key: KOROTOMI_UPDATE_KEYS
+        sync: false
