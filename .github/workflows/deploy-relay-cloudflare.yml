@@ -5,6 +5,8 @@ on:
     branches: [main, master]
     paths:
       - 'relay-cloudflare/**'
+      - 'relay-shared/**'
+      - 'scripts/sync-relay-core.mjs'
       - '.github/workflows/deploy-relay-cloudflare.yml'
   workflow_dispatch:
 
@@ -17,6 +19,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      - name: Verify Shared Relay Core Sync
+        run: node scripts/sync-relay-core.mjs --check
 
       - name: Ensure workers.dev subdomain is registered
         env:

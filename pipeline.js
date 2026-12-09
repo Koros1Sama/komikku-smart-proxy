@@ -613,7 +613,8 @@ export async function compressImageBufferV2(inputBuffer, magic, opts = {}) {
   const fmtRaw = String(opts.fmt || 'auto').trim().toLowerCase();
   const fmt = ['auto', 'avif', 'webp', 'jpg', 'jpeg'].includes(fmtRaw) ? fmtRaw : 'auto';
 
-  const meta = await sharp(inputBuffer, { limitInputPixels: MAX_INPUT_PIXELS }).metadata();
+  const runCpuSlot = typeof opts.runCpuSlot === 'function' ? opts.runCpuSlot : (fn) => fn();
+  const meta = await runCpuSlot(() => sharp(inputBuffer, { limitInputPixels: MAX_INPUT_PIXELS }).metadata());
   const srcWidth = meta.width || 0;
   const srcHeight = meta.height || 0;
   const isAnimated = (meta.pages || 1) > 1;
@@ -641,7 +642,7 @@ export async function compressImageBufferV2(inputBuffer, magic, opts = {}) {
     adaptiveDelta: 0,
   };
   if (!isAnimated && (enableAutoBw || enableAdaptive)) {
-    analysis = await analyzePageContent(inputBuffer);
+    analysis = await runCpuSlot(() => analyzePageContent(inputBuffer));
   }
 
   const useGrayscale = forceGrayscale || (enableAutoBw && analysis.isGrayscale);
@@ -674,27 +675,33 @@ export async function compressImageBufferV2(inputBuffer, magic, opts = {}) {
 
   const prepOpts = { maxWidth, srcWidth, useGrayscale, forceGrayscale, analysis, isAnimated };
   if (needsRawDecode) {
-    const prep = applyResizeAndTonalPrep(
-      sharp(inputBuffer, { limitInputPixels: MAX_INPUT_PIXELS }),
-      prepOpts,
-    );
-    const { data: rawPixels, info } = await prep.raw().toBuffer({ resolveWithObject: true });
-    snapNearWhiteAndBlack(rawPixels, info.channels);
-    if (shouldAttemptTrim) {
-      const trimmed = trimVerticalGutters(rawPixels, info);
-      trimmedPx = trimmed.trimmedPx;
-      finalWidth = trimmed.info.width;
-      finalHeight = trimmed.info.height;
-      rawForTranslation = trimmed.data;
-      infoForTranslation = trimmed.info;
-      pipeline = sharp(trimmed.data, { raw: trimmed.info });
-    } else {
-      finalWidth = info.width;
-      finalHeight = info.height;
-      rawForTranslation = rawPixels;
-      infoForTranslation = info;
-      pipeline = sharp(rawPixels, { raw: info });
-    }
+    const rawPrep = await runCpuSlot(async () => {
+      const prep = applyResizeAndTonalPrep(
+        sharp(inputBuffer, { limitInputPixels: MAX_INPUT_PIXELS }),
+        prepOpts,
+      );
+      const { data: rawPixels, info } = await prep.raw().toBuffer({ resolveWithObject: true });
+      snapNearWhiteAndBlack(rawPixels, info.channels);
+      if (shouldAttemptTrim) {
+        const trimmed = trimVerticalGutters(rawPixels, info);
+        return {
+          trimmedPx: trimmed.trimmedPx,
+          data: trimmed.data,
+          info: trimmed.info,
+        };
+      }
+      return {
+        trimmedPx: 0,
+        data: rawPixels,
+        info,
+      };
+    });
+    trimmedPx = rawPrep.trimmedPx;
+    finalWidth = rawPrep.info.width;
+    finalHeight = rawPrep.info.height;
+    rawForTranslation = rawPrep.data;
+    infoForTranslation = rawPrep.info;
+    pipeline = sharp(rawPrep.data, { raw: rawPrep.info });
   } else {
     pipeline = applyResizeAndTonalPrep(
       sharp(inputBuffer, {
@@ -706,15 +713,18 @@ export async function compressImageBufferV2(inputBuffer, magic, opts = {}) {
     );
   }
 
-  const encodePromise = encodePreparedPipeline(pipeline, {
-    width: finalWidth,
-    height: finalHeight,
-    quality: effectiveQ,
-    fmt,
-    wantJpg,
-    isGrayscale: useGrayscale,
-    isAnimated,
-  });
+  // Acquire the Sharp CPU slot ONLY for encoding so Lens HTTP I/O never stalls other image encodes!
+  const encodePromise = runCpuSlot(() =>
+    encodePreparedPipeline(pipeline, {
+      width: finalWidth,
+      height: finalHeight,
+      quality: effectiveQ,
+      fmt,
+      wantJpg,
+      isGrayscale: useGrayscale,
+      isAnimated,
+    }),
+  );
   const RACE_TRANSLATE_DEADLINE_MS = 6500;
   let trAbortController = null;
   let trTimer = null;
@@ -799,12 +809,13 @@ export async function compressAndSliceForBundleV2(inputBuffer, magic, pageIndexS
   const enableTrim = parseBoolFlag(opts.trim, true);
   const wantTranslate = parseBoolFlag(opts.tr, false);
   const onSliceTranslate = typeof opts.onSliceTranslate === 'function' ? opts.onSliceTranslate : null;
+  const runCpuSlot = typeof opts.runCpuSlot === 'function' ? opts.runCpuSlot : (fn) => fn();
   const requestedSliceMax = clampInt(opts.maxSliceHeight, 1500, 4000, 3800);
   const maxSliceHeight = wantTranslate || onSliceTranslate ? Math.min(requestedSliceMax, 3200) : requestedSliceMax;
   const fmtRaw = String(opts.fmt || 'auto').trim().toLowerCase();
   const fmt = ['auto', 'avif', 'webp', 'jpg', 'jpeg'].includes(fmtRaw) ? fmtRaw : 'auto';
 
-  const meta = await sharp(inputBuffer, { limitInputPixels: MAX_INPUT_PIXELS }).metadata();
+  const meta = await runCpuSlot(() => sharp(inputBuffer, { limitInputPixels: MAX_INPUT_PIXELS }).metadata());
   const isAnimated = (meta.pages || 1) > 1;
   if (isAnimated || !meta.width || !meta.height) {
     const single = await compressImageBufferV2(inputBuffer, magic, opts);
@@ -812,7 +823,7 @@ export async function compressAndSliceForBundleV2(inputBuffer, magic, pageIndexS
   }
 
   const analysis = enableAutoBw || enableAdaptive
-    ? await analyzePageContent(inputBuffer)
+    ? await runCpuSlot(() => analyzePageContent(inputBuffer))
     : { isGrayscale: false, isHazyScan: false, p2: 0, p98: 255, adaptiveDelta: 0 };
 
   const useGrayscale = forceGrayscale || (enableAutoBw && analysis.isGrayscale);
@@ -842,27 +853,32 @@ export async function compressAndSliceForBundleV2(inputBuffer, magic, pageIndexS
       if (h <= 0) break;
       sliceIdx++;
       const suffix = String(sliceIdx).padStart(3, '0');
-      const chunkPipe = applyResizeAndTonalPrep(
-        sharp(inputBuffer, { sequentialRead: true, limitInputPixels: MAX_INPUT_PIXELS }).extract({
-          left: 0,
-          top: srcTop,
-          width: rawSrcWidth,
-          height: h,
-        }),
-        { maxWidth, srcWidth: rawSrcWidth, useGrayscale, forceGrayscale, analysis, isAnimated: false },
-      );
-      const { data: chunkRaw, info: chunkInfo } = await chunkPipe.raw().toBuffer({ resolveWithObject: true });
-      snapNearWhiteAndBlack(chunkRaw, chunkInfo.channels);
+      const { data: chunkRaw, info: chunkInfo } = await runCpuSlot(async () => {
+        const chunkPipe = applyResizeAndTonalPrep(
+          sharp(inputBuffer, { sequentialRead: true, limitInputPixels: MAX_INPUT_PIXELS }).extract({
+            left: 0,
+            top: srcTop,
+            width: rawSrcWidth,
+            height: h,
+          }),
+          { maxWidth, srcWidth: rawSrcWidth, useGrayscale, forceGrayscale, analysis, isAnimated: false },
+        );
+        const raw = await chunkPipe.raw().toBuffer({ resolveWithObject: true });
+        snapNearWhiteAndBlack(raw.data, raw.info.channels);
+        return raw;
+      });
       const [encoded, translation] = await Promise.all([
-        encodePreparedPipeline(sharp(chunkRaw, { raw: chunkInfo }), {
-          width: chunkInfo.width,
-          height: chunkInfo.height,
-          quality: effectiveQ,
-          fmt,
-          wantJpg,
-          isGrayscale: useGrayscale,
-          isAnimated: false,
-        }),
+        runCpuSlot(() =>
+          encodePreparedPipeline(sharp(chunkRaw, { raw: chunkInfo }), {
+            width: chunkInfo.width,
+            height: chunkInfo.height,
+            quality: effectiveQ,
+            fmt,
+            wantJpg,
+            isGrayscale: useGrayscale,
+            isAnimated: false,
+          }),
+        ),
         onSliceTranslate
           ? Promise.resolve(onSliceTranslate(chunkRaw, chunkInfo)).catch(() => null)
           : Promise.resolve(null),
@@ -876,34 +892,38 @@ export async function compressAndSliceForBundleV2(inputBuffer, magic, pageIndexS
     return slices;
   }
 
-  const basePipe = applyResizeAndTonalPrep(
-    sharp(inputBuffer, { limitInputPixels: MAX_INPUT_PIXELS }),
-    { maxWidth, srcWidth: meta.width, useGrayscale, forceGrayscale, analysis, isAnimated: false },
-  );
-
-  let { data: rawPixels, info } = await basePipe.raw().toBuffer({ resolveWithObject: true });
-  snapNearWhiteAndBlack(rawPixels, info.channels);
-
-  let trimmedPx = 0;
-  if (enableTrim) {
-    const trimmed = trimVerticalGutters(rawPixels, info);
-    rawPixels = trimmed.data;
-    info = trimmed.info;
-    trimmedPx = trimmed.trimmedPx;
-  }
+  const prepped = await runCpuSlot(async () => {
+    const basePipe = applyResizeAndTonalPrep(
+      sharp(inputBuffer, { limitInputPixels: MAX_INPUT_PIXELS }),
+      { maxWidth, srcWidth: meta.width, useGrayscale, forceGrayscale, analysis, isAnimated: false },
+    );
+    let { data: rp, info: ri } = await basePipe.raw().toBuffer({ resolveWithObject: true });
+    snapNearWhiteAndBlack(rp, ri.channels);
+    let trPx = 0;
+    if (enableTrim) {
+      const trimmed = trimVerticalGutters(rp, ri);
+      rp = trimmed.data;
+      ri = trimmed.info;
+      trPx = trimmed.trimmedPx;
+    }
+    return { rawPixels: rp, info: ri, trimmedPx: trPx };
+  });
+  let { rawPixels, info, trimmedPx } = prepped;
 
   const isTall = info.height > maxSliceHeight && info.height / info.width > 2.2;
   if (!isTall) {
     const [encoded, translation] = await Promise.all([
-      encodePreparedPipeline(sharp(rawPixels, { raw: info }), {
-        width: info.width,
-        height: info.height,
-        quality: effectiveQ,
-        fmt,
-        wantJpg,
-        isGrayscale: useGrayscale,
-        isAnimated: false,
-      }),
+      runCpuSlot(() =>
+        encodePreparedPipeline(sharp(rawPixels, { raw: info }), {
+          width: info.width,
+          height: info.height,
+          quality: effectiveQ,
+          fmt,
+          wantJpg,
+          isGrayscale: useGrayscale,
+          isAnimated: false,
+        }),
+      ),
       onSliceTranslate ? Promise.resolve(onSliceTranslate(rawPixels, info)).catch(() => null) : Promise.resolve(null),
     ]);
     if (encoded.buffer.length >= inputBuffer.length && (trimmedPx === 0 || !translation)) {
@@ -925,15 +945,17 @@ export async function compressAndSliceForBundleV2(inputBuffer, magic, pageIndexS
     const slicePipe = sharp(sliceRaw, { raw: sliceInfo });
 
     const [encoded, translation] = await Promise.all([
-      encodePreparedPipeline(slicePipe, {
-        width: info.width,
-        height,
-        quality: effectiveQ,
-        fmt,
-        wantJpg,
-        isGrayscale: useGrayscale,
-        isAnimated: false,
-      }),
+      runCpuSlot(() =>
+        encodePreparedPipeline(slicePipe, {
+          width: info.width,
+          height,
+          quality: effectiveQ,
+          fmt,
+          wantJpg,
+          isGrayscale: useGrayscale,
+          isAnimated: false,
+        }),
+      ),
       onSliceTranslate ? Promise.resolve(onSliceTranslate(sliceRaw, sliceInfo)).catch(() => null) : Promise.resolve(null),
     ]);
 

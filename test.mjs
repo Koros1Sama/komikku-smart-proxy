@@ -44,11 +44,15 @@ import {
   isBlockedHostname as cfIsBlockedHostname,
   parseSafeHttpUrl as cfParseSafeHttpUrl,
   fetchWithSafeRedirects as cfFetchWithSafeRedirects,
+  detectRasterMagic as cfDetectRasterMagic,
+  sniffAndCapImageStream as cfSniffAndCapImageStream,
 } from './relay-cloudflare/src/index.js';
 import {
   isBlockedHostname as vercelIsBlockedHostname,
   parseSafeHttpUrl as vercelParseSafeHttpUrl,
   fetchWithSafeRedirects as vercelFetchWithSafeRedirects,
+  detectRasterMagic as vercelDetectRasterMagic,
+  sniffAndCapImageStream as vercelSniffAndCapImageStream,
 } from './relay-vercel/api/relay.js';
 
 function makeNoisyColorBuffer(width, height) {
@@ -839,5 +843,112 @@ describe('Phase 1A Audit Hardening (Dockerfile, IPv6 SSRF, /fetch cache/cookies,
       { signal: ac.signal },
     );
     assert.equal(aborted.status, 'error');
+  });
+});
+
+describe('Wave 1A Hardening (Shared Relay Core, Magic-Byte Sniff, Byte Cap, Cross-Origin Headers & Lens Non-Retryable)', () => {
+  it('enforces port 80/443 only and blocks IPv4-compatible & discard IPv6 on BOTH relays', () => {
+    for (const parseFn of [cfParseSafeHttpUrl, vercelParseSafeHttpUrl]) {
+      assert.ok(parseFn('https://cdn.example.com/1.jpg'));
+      assert.ok(parseFn('http://cdn.example.com:80/1.jpg'));
+      assert.ok(parseFn('https://cdn.example.com:443/1.jpg'));
+      assert.equal(parseFn('http://cdn.example.com:8080/1.jpg'), null);
+      assert.equal(parseFn('https://cdn.example.com:6379/1.jpg'), null);
+      assert.equal(parseFn('https://user:pass@cdn.example.com/1.jpg'), null);
+    }
+    for (const blockFn of [cfIsBlockedHostname, vercelIsBlockedHostname]) {
+      assert.equal(blockFn('::127.0.0.1'), true);
+      assert.equal(blockFn('::7f00:1'), true);
+      assert.equal(blockFn('100::1'), true);
+      assert.equal(blockFn('cdn.example.com'), false);
+    }
+  });
+
+  it('sniffs raster magic bytes across small chunks, rejects HTML/EXE without locked-stream throw, enforces byte cap, and skips HEAD', async () => {
+    // 1) Small 2-byte chunks of a valid PNG pass magic-byte sniffing
+    const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 73, 72, 68, 82, 1, 2, 3, 4]);
+    const chunkedPng = new ReadableStream({
+      start(c) {
+        for (let i = 0; i < pngBytes.length; i += 2) {
+          c.enqueue(pngBytes.subarray(i, i + 2));
+        }
+        c.close();
+      },
+    });
+    const ok = await cfSniffAndCapImageStream({ body: chunkedPng }, 'GET', 1024);
+    assert.equal(ok.ok, true);
+    assert.equal(ok.detectedMime, 'image/png');
+    const out = Buffer.from(await new Response(ok.stream).arrayBuffer());
+    assert.deepEqual(out, Buffer.from(pngBytes));
+
+    // 2) HTML masquerading as application/octet-stream is rejected cleanly (no locked-stream TypeError!)
+    let cancelled = false;
+    const htmlStream = new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('<html><body>Not an image</body></html>'));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const bad = await vercelSniffAndCapImageStream({ body: htmlStream }, 'GET', 1024);
+    assert.equal(bad.ok, false);
+    assert.equal(bad.status, 415);
+    assert.equal(cancelled, true);
+
+    // 3) Chunked stream exceeding hard cap aborts stream cleanly
+    const jpegHead = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1]);
+    const bigStream = new ReadableStream({
+      start(c) {
+        c.enqueue(jpegHead);
+        c.enqueue(new Uint8Array(64));
+        c.close();
+      },
+    });
+    const capped = await cfSniffAndCapImageStream({ body: bigStream }, 'GET', 32);
+    assert.equal(capped.ok, true);
+    await assert.rejects(() => new Response(capped.stream).arrayBuffer());
+
+    // 4) HEAD skips body sniffing
+    const headRes = await vercelSniffAndCapImageStream({ body: null }, 'HEAD', 1024);
+    assert.equal(headRes.ok, true);
+    assert.equal(headRes.stream, null);
+    assert.equal(cfDetectRasterMagic(jpegHead), 'image/jpeg');
+    assert.equal(vercelDetectRasterMagic(new Uint8Array([0x50, 0x4b, 0x03, 0x04])), null);
+  });
+
+  it('strips x-api-key, x-auth-token, x-csrf-token, x-xsrf-token on cross-origin redirects', () => {
+    const cleaned = stripSensitiveCrossOriginHeaders({
+      Cookie: 'a=1',
+      Authorization: 'Bearer x',
+      'X-Api-Key': 'k1',
+      'X-Auth-Token': 'k2',
+      'X-CSRF-Token': 'k3',
+      'X-XSRF-Token': 'k4',
+      Accept: 'text/html',
+    });
+    assert.deepEqual(cleaned, { Accept: 'text/html' });
+  });
+
+  it('does NOT retry non-retryable HTTP 400 from Google Lens', async () => {
+    let calls = 0;
+    const srv = http.createServer((_req, res) => {
+      calls++;
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      res.end('Bad Request');
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    try {
+      const tr = await translateRawImageWithLens(
+        Buffer.alloc(32 * 32 * 3, 255),
+        { width: 32, height: 32, channels: 3 },
+        { endpoint: `http://127.0.0.1:${port}/v1/crupload`, maxRetries: 2 },
+      );
+      assert.equal(tr.status, 'error');
+      assert.equal(calls, 1, `Expected 1 attempt on HTTP 400 (no retry), got ${calls}`);
+    } finally {
+      srv.close();
+    }
   });
 });

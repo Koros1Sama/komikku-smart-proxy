@@ -30,6 +30,9 @@ const KOROTOMI_RELEASES_PUBLIC_WEB = (
 ).trim().replace(/\/+$/, '');
 const KOROTOMI_RELEASE_GH_TOKEN = (process.env.KOROTOMI_RELEASE_GH_TOKEN || '').trim();
 const LEGACY_DEFAULT_UPDATE_KEY = 'krtm_upd_9f4b2a7e8c1d5036e9a4f2c7b8103d5e';
+const HAS_EXPLICIT_UPDATE_KEYS = Boolean(
+  (process.env.KOROTOMI_UPDATE_KEYS || '').trim() || (process.env.KOROTOMI_UPDATE_KEY || '').trim(),
+);
 const KOROTOMI_UPDATE_KEYS = (() => {
   const fromList = (process.env.KOROTOMI_UPDATE_KEYS || '')
     .split(',')
@@ -37,20 +40,29 @@ const KOROTOMI_UPDATE_KEYS = (() => {
     .filter(Boolean);
   const single = (process.env.KOROTOMI_UPDATE_KEY || '').trim();
   const combined = [...new Set([...fromList, ...(single ? [single] : [])])];
-  return combined.length > 0 ? combined : [LEGACY_DEFAULT_UPDATE_KEY];
+  if (combined.length > 0) return combined;
+  // In production, fail-closed on /korotomi-update/* when no env key is set (never crash boot!)
+  return process.env.NODE_ENV === 'production' ? [] : [LEGACY_DEFAULT_UPDATE_KEY];
 })();
-const KOROTOMI_UPDATE_KEY = KOROTOMI_UPDATE_KEYS[0];
-const PUBLIC_BASE_URL = (
-  process.env.PUBLIC_BASE_URL ||
-  process.env.RENDER_EXTERNAL_URL ||
-  ''
-).trim().replace(/\/+$/, '');
+const KOROTOMI_UPDATE_KEY = KOROTOMI_UPDATE_KEYS[0] || '';
+const PUBLIC_BASE_URL = (() => {
+  const raw = (process.env.PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    return (u.protocol === 'https:' || u.protocol === 'http:') ? `${u.protocol}//${u.host}` : '';
+  } catch {
+    return '';
+  }
+})();
 const RELEASE_CACHE_TTL_MS = 5 * 60 * 1000;
 const RELEASE_REFRESH_COOLDOWN_MS = 60 * 1000;
 let releaseCacheEntry = { data: null, expiresAt: 0, lastForcedRefreshAt: 0 };
+const MAX_INFLIGHT_FETCH = Math.max(1, Number(process.env.MAX_INFLIGHT_FETCH || 12));
 const MAX_INFLIGHT_COMPRESS = Math.max(1, Number(process.env.MAX_INFLIGHT_COMPRESS || 3));
 const MAX_CONCURRENT_BUNDLES = Math.max(1, Number(process.env.MAX_CONCURRENT_BUNDLES || 1));
 const MAX_CONCURRENT_APK_STREAMS = Math.max(1, Number(process.env.MAX_CONCURRENT_APK_STREAMS || 2));
+let inflightFetchCount = 0;
 let inflightCompressCount = 0;
 let inflightBundleCount = 0;
 let inflightApkStreamCount = 0;
@@ -63,7 +75,7 @@ const COVER_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours for compressed cover
 const HTML_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes for catalog/chapter HTML/JSON
 const TR_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes for /compress -> /tr/:id side-channel overlays
 const DEFAULT_UA =
-  'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+  'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36';
 
 // Persistent Keep-Alive pools eliminate repeated TLS handshakes on slow origins
 const httpKeepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 32, maxFreeSockets: 16 });
@@ -118,7 +130,11 @@ export function stripSensitiveCrossOriginHeaders(headersObj) {
       lower === 'authorization' ||
       lower === 'proxy-authorization' ||
       lower === 'referer' ||
-      lower === 'origin'
+      lower === 'origin' ||
+      lower === 'x-api-key' ||
+      lower === 'x-auth-token' ||
+      lower === 'x-csrf-token' ||
+      lower === 'x-xsrf-token'
     ) {
       delete clean[key];
     }
@@ -228,6 +244,20 @@ const originLimiter = new PerOriginPoliteLimiter(3, 150);
 const SPECULATIVE_PREFETCH_MAX_PAGES = 3;
 const HOST_429_COOLDOWN_MS = 10 * 60 * 1000;
 const host429CooldownUntil = new Map();
+function recordHost429Cooldown(hostname) {
+  const now = Date.now();
+  if (host429CooldownUntil.size >= 128) {
+    for (const [k, exp] of host429CooldownUntil.entries()) {
+      if (exp <= now) host429CooldownUntil.delete(k);
+    }
+    while (host429CooldownUntil.size >= 256) {
+      const oldest = host429CooldownUntil.keys().next().value;
+      if (oldest === undefined) break;
+      host429CooldownUntil.delete(oldest);
+    }
+  }
+  host429CooldownUntil.set(hostname.toLowerCase(), now + HOST_429_COOLDOWN_MS);
+}
 const inFlightPrefetches = new Set();
 
 const serverStats = {
@@ -619,7 +649,7 @@ export function computeBundleDigitCount(pages, totalPagesHint = 0) {
 /**
  * Performs an SSRF-safe HTTP(S) GET with pinned DNS IP and manual redirect validation.
  */
-async function safeFetchImageBuffer(targetUrl, { referer, userAgent } = {}) {
+async function safeFetchImageBuffer(targetUrl, { referer, userAgent, signal } = {}) {
   const safeRef = sanitizeReferer(referer);
   const safeUa = (userAgent || DEFAULT_UA).replace(/[\r\n]/g, ' ').slice(0, 300);
 
@@ -627,8 +657,10 @@ async function safeFetchImageBuffer(targetUrl, { referer, userAgent } = {}) {
   let currentRef = safeRef;
 
   for (let depth = 0; depth <= MAX_REDIRECTS; depth++) {
+    if (signal?.aborted) throw new HttpError(499, 'Client aborted image fetch');
     const parsed = validateTargetUrl(currentUrl);
     const resolved = await resolveAndValidateHost(parsed.hostname);
+    if (signal?.aborted) throw new HttpError(499, 'Client aborted image fetch');
     const isHttps = parsed.protocol === 'https:';
     const transport = isHttps ? https : http;
 
@@ -670,6 +702,7 @@ async function safeFetchImageBuffer(targetUrl, { referer, userAgent } = {}) {
         method: 'GET',
         headers: reqHeaders,
         timeout: FETCH_TIMEOUT_MS,
+        signal,
         agent: isHttps ? httpsKeepAliveAgent : httpKeepAliveAgent,
         lookup: createPinnedLookup(resolved),
       };
@@ -989,7 +1022,7 @@ async function safeFetchUpstreamBridge(
         const status = res.statusCode || 502;
         if (status === 429) {
           serverStats.rateLimit429Count++;
-          host429CooldownUntil.set(parsed.hostname.toLowerCase(), Date.now() + HOST_429_COOLDOWN_MS);
+          recordHost429Cooldown(parsed.hostname);
         }
         const rawSetCookie = res.headers['set-cookie'];
         const hopCookies = Array.isArray(rawSetCookie)
@@ -1066,6 +1099,9 @@ async function safeFetchUpstreamBridge(
             contentEncoding: res.headers['content-encoding'],
             finalUrl: parsed.toString(),
             setCookies: scopedCookies,
+            cfMitigated: res.headers['cf-mitigated'] || null,
+            serverHeader: res.headers['server'] || null,
+            retryAfter: res.headers['retry-after'] || null,
           });
         });
 
@@ -1098,6 +1134,9 @@ async function safeFetchUpstreamBridge(
       body: decompressed,
       finalUrl: hop.finalUrl,
       setCookies: hop.setCookies,
+      cfMitigated: hop.cfMitigated,
+      serverHeader: hop.serverHeader,
+      retryAfter: hop.retryAfter,
     };
   }
 
@@ -1169,12 +1208,16 @@ export function sanitizeKorotomiReleases(rawReleases, publicOrigin, updateKey) {
   return rawReleases
     .filter((rel) => rel && !rel.draft && typeof rel.tag_name === 'string')
     .map((rel) => {
-      const apkAssets = (Array.isArray(rel.assets) ? rel.assets : [])
+      const rawAssets = Array.isArray(rel.assets) ? rel.assets : [];
+      const apkAssets = rawAssets
         .filter((a) => a && typeof a.name === 'string' && a.name.toLowerCase().endsWith('.apk') && Number.isInteger(a.id))
         .map((a) => ({
           name: a.name,
           browser_download_url: `${publicOrigin}/korotomi-update/asset/${a.id}?k=${encodedKey}`,
         }));
+      const shaAsset = rawAssets.find(
+        (a) => a && typeof a.name === 'string' && a.name === 'SHA256SUMS.txt' && Number.isInteger(a.id),
+      );
       return {
         tag_name: rel.tag_name,
         body: typeof rel.body === 'string' ? rel.body : '',
@@ -1182,6 +1225,7 @@ export function sanitizeKorotomiReleases(rawReleases, publicOrigin, updateKey) {
         prerelease: Boolean(rel.prerelease),
         draft: false,
         assets: apkAssets,
+        ...(shaAsset ? { sha256sums_url: `${publicOrigin}/korotomi-update/asset/${shaAsset.id}?k=${encodedKey}` } : {}),
       };
     })
     .filter((rel) => rel.assets.length > 0);
@@ -1272,6 +1316,11 @@ function resolvePrivateAssetSignedUrl(assetId) {
 }
 
 async function handleKorotomiUpdateRequest(req, res, parsedUrl, path) {
+  if (KOROTOMI_UPDATE_KEYS.length === 0) {
+    res.writeHead(503, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Update gateway key not configured on server' }));
+    return;
+  }
   if (!checkKorotomiUpdateAuth(req, parsedUrl)) {
     res.writeHead(401, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Unauthorized update client' }));
@@ -1286,11 +1335,13 @@ async function handleKorotomiUpdateRequest(req, res, parsedUrl, path) {
   const publicOrigin =
     PUBLIC_BASE_URL ||
     (() => {
-      const proto = (req.headers['x-forwarded-proto'] || 'https').toString().split(',')[0].trim();
-      const host = (req.headers['x-forwarded-host'] || req.headers.host || 'komikku-smart-proxy.onrender.com')
+      const rawProto = (req.headers['x-forwarded-proto'] || 'https').toString().split(',')[0].trim().toLowerCase();
+      const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
+      const rawHost = (req.headers.host || 'komikku-smart-proxy.onrender.com')
         .toString()
         .split(',')[0]
         .trim();
+      const host = /^[a-z0-9.-]+(?::\d{1,5})?$/i.test(rawHost) ? rawHost : 'komikku-smart-proxy.onrender.com';
       return `${proto}://${host}`;
     })();
   const suppliedKey = (req.headers['x-korotomi-update-key'] || parsedUrl.searchParams.get('k') || '')
@@ -1593,6 +1644,12 @@ async function handleRequestInner(req, res, parsedUrl) {
       res.end(JSON.stringify({ error: 'Missing target URL (X-Target-Url header or url param)' }));
       return;
     }
+    if (inflightFetchCount >= MAX_INFLIGHT_FETCH) {
+      res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '2' });
+      res.end(JSON.stringify({ error: 'Bridge busy; retry shortly' }));
+      return;
+    }
+    inflightFetchCount++;
 
     try {
       const targetMethod = (req.headers['x-target-method'] || parsedUrl.searchParams.get('method') || 'GET')
@@ -1646,6 +1703,16 @@ async function handleRequestInner(req, res, parsedUrl) {
         'X-Proxy-Bridge': 'komikku-v2',
         'X-Cache': cacheStatus,
       };
+      if (upstream.cfMitigated) {
+        resHeaders['cf-mitigated'] = String(upstream.cfMitigated);
+        resHeaders['X-Upstream-Challenge'] = 'cf';
+      }
+      if (upstream.serverHeader) {
+        resHeaders['X-Upstream-Server'] = String(upstream.serverHeader);
+      }
+      if (upstream.retryAfter) {
+        resHeaders['Retry-After'] = String(upstream.retryAfter);
+      }
       if (shouldGzip) {
         resHeaders['Content-Encoding'] = 'gzip';
       }
@@ -1663,6 +1730,8 @@ async function handleRequestInner(req, res, parsedUrl) {
       const status = err instanceof HttpError ? err.status : 502;
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message || 'Zero-VPN bridge fetch failed' }));
+    } finally {
+      inflightFetchCount = Math.max(0, inflightFetchCount - 1);
     }
     return;
   }
@@ -1719,21 +1788,21 @@ async function handleRequestInner(req, res, parsedUrl) {
       try {
         const fetched = await safeFetchImageBuffer(targetUrl, { referer, userAgent });
         origBuf = fetched.buffer;
-        result = await withSharpSlot(() =>
-          compressImageBuffer(origBuf, fetched.magic, {
-            w: wParam,
-            q: qParam,
-            jpg: jpgParam,
-            bw: bwParam,
-            fmt: fmtParam,
-            trim: parsedUrl.searchParams.get('trim'),
-            autobw: parsedUrl.searchParams.get('autobw'),
-            adaptive: parsedUrl.searchParams.get('adaptive'),
-            onPreQuantized: wantTr
-              ? (rawPixels, info, signal) => translateRawImageWithLens(rawPixels, info, { targetLang, signal })
-              : null,
-          }),
-        );
+        // Pass withSharpSlot into pipeline.js so ONLY Sharp decode/encode holds CPU slots (never Lens HTTP I/O!)
+        result = await compressImageBuffer(origBuf, fetched.magic, {
+          w: wParam,
+          q: qParam,
+          jpg: jpgParam,
+          bw: bwParam,
+          fmt: fmtParam,
+          trim: parsedUrl.searchParams.get('trim'),
+          autobw: parsedUrl.searchParams.get('autobw'),
+          adaptive: parsedUrl.searchParams.get('adaptive'),
+          runCpuSlot: withSharpSlot,
+          onPreQuantized: wantTr
+            ? (rawPixels, info, signal) => translateRawImageWithLens(rawPixels, info, { targetLang, signal })
+            : null,
+        });
       } finally {
         inflightCompressCount = Math.max(0, inflightCompressCount - 1);
       }
@@ -1840,8 +1909,12 @@ async function handleRequestInner(req, res, parsedUrl) {
       let blockedFailures = 0;
       let earlyAbortBlocked = false;
       let clientAborted = false;
+      const bundleAbortController = new AbortController();
       const onClose = () => {
-        if (!res.writableEnded) clientAborted = true;
+        if (!res.writableEnded) {
+          clientAborted = true;
+          bundleAbortController.abort();
+        }
       };
       if (typeof res.on === 'function') res.on('close', onClose);
 
@@ -1957,17 +2030,22 @@ async function handleRequestInner(req, res, parsedUrl) {
             const { buffer: origBuf, magic } = await safeFetchImageBuffer(p.url, {
               referer: p.referer,
               userAgent: p.userAgent,
+              signal: bundleAbortController.signal,
             });
             if (clientAborted) return;
             const bundleOpts = wantTranslate
               ? {
                   ...body,
                   tr: true,
+                  runCpuSlot: withSharpSlot,
                   onSliceTranslate: (sliceRaw, sliceInfo) =>
-                    translateRawImageWithLens(sliceRaw, sliceInfo, { targetLang }),
+                    translateRawImageWithLens(sliceRaw, sliceInfo, {
+                      targetLang,
+                      signal: bundleAbortController.signal,
+                    }),
                 }
-              : body;
-            const slices = await withSharpSlot(() => compressAndSliceForBundle(origBuf, magic, prefix, bundleOpts));
+              : { ...body, runCpuSlot: withSharpSlot };
+            const slices = await compressAndSliceForBundle(origBuf, magic, prefix, bundleOpts);
             if (clientAborted) return;
             if (!Array.isArray(slices) || slices.length === 0) {
               failedPages.push({ index: idx, url: p.url, error: 'Empty compressed slice output' });
@@ -2031,7 +2109,8 @@ async function handleRequestInner(req, res, parsedUrl) {
               }),
             );
           } else if (!res.writableEnded) {
-            res.end();
+            if (typeof res.destroy === 'function') res.destroy();
+            else res.end();
           }
           return;
         } else {

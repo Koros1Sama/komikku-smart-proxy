@@ -19,7 +19,8 @@ const inflateAsync = promisify(zlib.inflate);
 const DEFAULT_LENS_ENDPOINT = 'https://lensfrontend-pa.googleapis.com/v1/crupload';
 const DEFAULT_LENS_API_KEY = 'AIzaSyDr2UxVnv_U85AbhhY8XSHSIavUW0DC-sY';
 const DEFAULT_LENS_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36';
+const MAX_LENS_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 // Chromium lens_bitmap_processing.cc parity: JPEG q=40, max 1.5M area & 1600px
 const LENS_MAX_AREA = 1_500_000;
@@ -362,15 +363,27 @@ function postLensOnce(endpoint, apiKey, payloadBuf, timeoutMs, signal) {
       },
       (res) => {
         const chunks = [];
-        res.on('data', (c) => chunks.push(c));
+        let receivedBytes = 0;
+        res.on('data', (c) => {
+          receivedBytes += c.length;
+          if (receivedBytes > MAX_LENS_RESPONSE_BYTES) {
+            res.destroy();
+            req.destroy();
+            const sizeErr = new Error('Google Lens response exceeded max byte cap');
+            sizeErr.nonRetryable = true;
+            reject(sizeErr);
+            return;
+          }
+          chunks.push(c);
+        });
         res.on('end', async () => {
           try {
             let body = Buffer.concat(chunks);
             const enc = String(res.headers['content-encoding'] || '').toLowerCase();
             if (enc.includes('gzip') && body.length > 0) {
-              body = await gunzipAsync(body);
+              body = await gunzipAsync(body, { maxOutputLength: MAX_LENS_RESPONSE_BYTES });
             } else if (enc.includes('deflate') && body.length > 0) {
-              body = await inflateAsync(body);
+              body = await inflateAsync(body, { maxOutputLength: MAX_LENS_RESPONSE_BYTES });
             }
             resolve({
               status: res.statusCode || 502,
@@ -431,11 +444,12 @@ async function sendLensRequestWithRetry(payloadBuf, opts = {}) {
       }
       lastErr = new Error(`Google Lens HTTP ${res.status}`);
       if (![429, 500, 502, 503, 504].includes(res.status)) {
+        lastErr.nonRetryable = true;
         throw lastErr;
       }
     } catch (err) {
       lastErr = err;
-      if (signal?.aborted) throw err;
+      if (err?.nonRetryable || signal?.aborted) throw err;
     }
   }
   throw lastErr || new Error('Google Lens request failed');
