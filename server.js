@@ -30,9 +30,7 @@ const KOROTOMI_RELEASES_PUBLIC_WEB = (
 ).trim().replace(/\/+$/, '');
 const KOROTOMI_RELEASE_GH_TOKEN = (process.env.KOROTOMI_RELEASE_GH_TOKEN || '').trim();
 const LEGACY_DEFAULT_UPDATE_KEY = 'krtm_upd_9f4b2a7e8c1d5036e9a4f2c7b8103d5e';
-const HAS_EXPLICIT_UPDATE_KEYS = Boolean(
-  (process.env.KOROTOMI_UPDATE_KEYS || '').trim() || (process.env.KOROTOMI_UPDATE_KEY || '').trim(),
-);
+const STRICT_UPDATE_KEY_ENV = /^(1|true|yes)$/i.test((process.env.STRICT_UPDATE_KEY_ENV || '').trim());
 const KOROTOMI_UPDATE_KEYS = (() => {
   const fromList = (process.env.KOROTOMI_UPDATE_KEYS || '')
     .split(',')
@@ -41,8 +39,9 @@ const KOROTOMI_UPDATE_KEYS = (() => {
   const single = (process.env.KOROTOMI_UPDATE_KEY || '').trim();
   const combined = [...new Set([...fromList, ...(single ? [single] : [])])];
   if (combined.length > 0) return combined;
-  // In production, fail-closed on /korotomi-update/* when no env key is set (never crash boot!)
-  return process.env.NODE_ENV === 'production' ? [] : [LEGACY_DEFAULT_UPDATE_KEY];
+  if (STRICT_UPDATE_KEY_ENV) return [];
+  // Keep existing Korotomi APKs updating cleanly until KOROTOMI_UPDATE_KEY(S) is rotated via env
+  return [LEGACY_DEFAULT_UPDATE_KEY];
 })();
 const KOROTOMI_UPDATE_KEY = KOROTOMI_UPDATE_KEYS[0] || '';
 const PUBLIC_BASE_URL = (() => {
