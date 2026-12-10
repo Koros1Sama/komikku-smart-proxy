@@ -2,3 +2,8 @@ name = "korotomi-image-relay"
 main = "src/index.js"
 compatibility_date = "2026-01-01"
 workers_dev = true
+
+[triggers]
+# Keep Render smart proxy awake during active reading hours:
+# 07:00 AM - 02:00 AM Yemen time (UTC+3) == 04:00 - 22:59 UTC (~590h/mo < 750h Render Free cap)
+crons = ["*/12 4-22 * * *"]

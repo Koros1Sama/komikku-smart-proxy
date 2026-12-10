@@ -57,7 +57,42 @@ function parseRelayTarget(url) {
   return null;
 }
 
+export const DEFAULT_RENDER_PROXY_URL = 'https://komikku-smart-proxy.onrender.com';
+const KEEPALIVE_TIMEOUT_MS = 25000;
+
+export async function pingRenderHealth(env = {}, fetchImpl = fetch) {
+  const rawBase = String(env?.RENDER_PROXY_URL || DEFAULT_RENDER_PROXY_URL).trim().replace(/\/+$/, '');
+  const healthUrl = parseSafeHttpUrl(`${rawBase}/health`);
+  if (!healthUrl || healthUrl.protocol !== 'https:') {
+    return { ok: false, status: 0 };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), KEEPALIVE_TIMEOUT_MS);
+  try {
+    const resp = await fetchImpl(healthUrl.toString(), {
+      method: 'GET',
+      headers: {
+        'user-agent': 'Korotomi-KeepAlive/1.0',
+        accept: 'application/json',
+        'cache-control': 'no-cache',
+      },
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+    cancelBodyQuietly(resp);
+    return { ok: resp.status >= 200 && resp.status < 400, status: resp.status };
+  } catch {
+    return { ok: false, status: 0 };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export default {
+  async scheduled(_event, env, ctx) {
+    ctx.waitUntil(pingRenderHealth(env));
+  },
+
   async fetch(request) {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return new Response('Method Not Allowed', { status: 405 });

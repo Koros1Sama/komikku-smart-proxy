@@ -46,6 +46,7 @@ import {
   fetchWithSafeRedirects as cfFetchWithSafeRedirects,
   detectRasterMagic as cfDetectRasterMagic,
   sniffAndCapImageStream as cfSniffAndCapImageStream,
+  pingRenderHealth as cfPingRenderHealth,
 } from './relay-cloudflare/src/index.js';
 import {
   isBlockedHostname as vercelIsBlockedHostname,
@@ -950,5 +951,25 @@ describe('Wave 1A Hardening (Shared Relay Core, Magic-Byte Sniff, Byte Cap, Cros
     } finally {
       srv.close();
     }
+  });
+
+  it('pings Render /health safely from Cloudflare Cron trigger (07:00-02:00 Yemen / 04-22 UTC)', async () => {
+    const wranglerToml = fs.readFileSync(new URL('./relay-cloudflare/wrangler.toml', import.meta.url), 'utf8');
+    assert.ok(wranglerToml.includes('*/12 4-22 * * *'), 'wrangler.toml must schedule 07:00-02:00 Yemen (04-22 UTC)');
+
+    let requestedUrl = '';
+    const okRes = await cfPingRenderHealth({}, async (url) => {
+      requestedUrl = url;
+      return new Response(JSON.stringify({ status: 'ok' }), { status: 200 });
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.status, 200);
+    assert.equal(requestedUrl, 'https://komikku-smart-proxy.onrender.com/health');
+
+    // SSRF guard: must refuse non-https or private IP overrides
+    const badRes = await cfPingRenderHealth({ RENDER_PROXY_URL: 'http://127.0.0.1:7860' }, async () => {
+      throw new Error('must not fetch loopback');
+    });
+    assert.equal(badRes.ok, false);
   });
 });
