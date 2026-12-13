@@ -57,12 +57,15 @@ const PUBLIC_BASE_URL = (() => {
 const RELEASE_CACHE_TTL_MS = 5 * 60 * 1000;
 const RELEASE_REFRESH_COOLDOWN_MS = 60 * 1000;
 let releaseCacheEntry = { data: null, expiresAt: 0, lastForcedRefreshAt: 0 };
-const MAX_INFLIGHT_FETCH = Math.max(1, Number(process.env.MAX_INFLIGHT_FETCH || 12));
-const MAX_INFLIGHT_COMPRESS = Math.max(1, Number(process.env.MAX_INFLIGHT_COMPRESS || 3));
+const MAX_INFLIGHT_FETCH = Math.max(1, Number(process.env.MAX_INFLIGHT_FETCH || 24));
+const MAX_INFLIGHT_COMPRESS = Math.max(1, Number(process.env.MAX_INFLIGHT_COMPRESS || 4));
+const MAX_QUEUED_COMPRESS = Math.max(4, Number(process.env.MAX_QUEUED_COMPRESS || 20));
+const COMPRESS_QUEUE_TIMEOUT_MS = Math.max(1000, Number(process.env.COMPRESS_QUEUE_TIMEOUT_MS || 12000));
 const MAX_CONCURRENT_BUNDLES = Math.max(1, Number(process.env.MAX_CONCURRENT_BUNDLES || 1));
 const MAX_CONCURRENT_APK_STREAMS = Math.max(1, Number(process.env.MAX_CONCURRENT_APK_STREAMS || 2));
 let inflightFetchCount = 0;
 let inflightCompressCount = 0;
+const compressWaiters = [];
 let inflightBundleCount = 0;
 let inflightApkStreamCount = 0;
 const MAX_DOWNLOAD_BYTES = Number(process.env.MAX_DOWNLOAD_BYTES || 35 * 1024 * 1024); // 35 MB cap
@@ -104,6 +107,68 @@ function withSharpSlot(fn) {
     if (sharpActive < SHARP_MAX_CONCURRENT) start();
     else sharpWaiters.push(start);
   });
+}
+
+function acquireCompressSlot(res) {
+  if (res?.destroyed || res?.writableEnded) {
+    return Promise.resolve(null);
+  }
+  if (inflightCompressCount < MAX_INFLIGHT_COMPRESS) {
+    inflightCompressCount++;
+    return Promise.resolve(true);
+  }
+  if (compressWaiters.length >= MAX_QUEUED_COMPRESS) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const cleanupListener = () => {
+      if (typeof res?.off === 'function') res.off('close', onClose);
+    };
+    const waiter = {
+      grant() {
+        if (settled) return false;
+        settled = true;
+        clearTimeout(timer);
+        cleanupListener();
+        if (res?.destroyed || res?.writableEnded) {
+          resolve(null);
+          return false;
+        }
+        inflightCompressCount++;
+        resolve(true);
+        return true;
+      },
+    };
+    const removeWaiter = () => {
+      const idx = compressWaiters.indexOf(waiter);
+      if (idx !== -1) compressWaiters.splice(idx, 1);
+    };
+    const onClose = () => {
+      if (settled || res?.writableEnded) return;
+      settled = true;
+      clearTimeout(timer);
+      removeWaiter();
+      resolve(null);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanupListener();
+      removeWaiter();
+      resolve(false);
+    }, COMPRESS_QUEUE_TIMEOUT_MS);
+    if (typeof res?.on === 'function') res.on('close', onClose);
+    compressWaiters.push(waiter);
+  });
+}
+
+function releaseCompressSlot() {
+  inflightCompressCount = Math.max(0, inflightCompressCount - 1);
+  while (inflightCompressCount < MAX_INFLIGHT_COMPRESS && compressWaiters.length > 0) {
+    const next = compressWaiters.shift();
+    if (next && next.grant()) break;
+  }
 }
 
 /**
@@ -1644,7 +1709,11 @@ async function handleRequestInner(req, res, parsedUrl) {
       return;
     }
     if (inflightFetchCount >= MAX_INFLIGHT_FETCH) {
-      res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '2' });
+      res.writeHead(503, {
+        'Content-Type': 'application/json',
+        'Retry-After': '2',
+        'X-Proxy-Bridge': 'komikku-v2',
+      });
       res.end(JSON.stringify({ error: 'Bridge busy; retry shortly' }));
       return;
     }
@@ -1727,7 +1796,11 @@ async function handleRequestInner(req, res, parsedUrl) {
     } catch (err) {
       serverStats.requestsFailed++;
       const status = err instanceof HttpError ? err.status : 502;
-      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.writeHead(status, {
+        'Content-Type': 'application/json',
+        'X-Proxy-Bridge': 'komikku-v2',
+        'X-Upstream-Error': '1',
+      });
       res.end(JSON.stringify({ error: err.message || 'Zero-VPN bridge fetch failed' }));
     } finally {
       inflightFetchCount = Math.max(0, inflightFetchCount - 1);
@@ -1775,13 +1848,16 @@ async function handleRequestInner(req, res, parsedUrl) {
         }
       }
 
-      if (inflightCompressCount >= MAX_INFLIGHT_COMPRESS) {
+      const slotResult = await acquireCompressSlot(res);
+      if (slotResult === null) {
+        return; // Client disconnected while queued
+      }
+      if (!slotResult) {
         res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '3' });
         res.end(JSON.stringify({ error: 'Proxy busy; retry shortly' }));
         return;
       }
 
-      inflightCompressCount++;
       let origBuf;
       let result;
       try {
@@ -1803,7 +1879,7 @@ async function handleRequestInner(req, res, parsedUrl) {
             : null,
         });
       } finally {
-        inflightCompressCount = Math.max(0, inflightCompressCount - 1);
+        releaseCompressSlot();
       }
 
       const saved = Math.max(0, origBuf.length - result.buffer.length);
@@ -2174,4 +2250,4 @@ if (isMain && process.env.NODE_ENV !== 'test') {
   });
 }
 
-export { server, compressImageBuffer, compressAndSliceForBundle };
+export { server, compressImageBuffer, compressAndSliceForBundle, acquireCompressSlot, releaseCompressSlot };

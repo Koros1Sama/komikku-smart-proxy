@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import { PassThrough, Readable } from 'node:stream';
@@ -21,6 +22,8 @@ import {
   computeBundleDigitCount,
   buildFetchCacheKey,
   mergeSameOriginRedirectCookies,
+  acquireCompressSlot,
+  releaseCompressSlot,
 } from './server.js';
 import {
   analyzePageContent,
@@ -971,5 +974,61 @@ describe('Wave 1A Hardening (Shared Relay Core, Magic-Byte Sniff, Byte Cap, Cros
       throw new Error('must not fetch loopback');
     });
     assert.equal(badRes.ok, false);
+  });
+
+  it('queues >4 concurrent /compress slots in FIFO order and drops disconnected clients via res close', async () => {
+    const makeRes = () => {
+      const ee = new EventEmitter();
+      ee.destroyed = false;
+      ee.writableEnded = false;
+      return ee;
+    };
+    // Fill all 4 active compress slots
+    const active = [makeRes(), makeRes(), makeRes(), makeRes()];
+    for (const r of active) {
+      assert.equal(await acquireCompressSlot(r), true);
+    }
+    try {
+      const queuedA = makeRes();
+      const queuedAborted = makeRes();
+      const queuedB = makeRes();
+      const pA = acquireCompressSlot(queuedA);
+      const pAborted = acquireCompressSlot(queuedAborted);
+      const pB = acquireCompressSlot(queuedB);
+
+      // Client aborts while queued -> resolves null immediately without leaking a slot
+      queuedAborted.emit('close');
+      assert.equal(await pAborted, null);
+
+      // Release 2 active slots -> queuedA then queuedB are granted cleanly (no instant 503)
+      releaseCompressSlot();
+      assert.equal(await pA, true);
+      releaseCompressSlot();
+      assert.equal(await pB, true);
+    } finally {
+      // Release all 4 active slots (original 2 remaining + queuedA + queuedB)
+      for (let i = 0; i < 4; i++) releaseCompressSlot();
+    }
+  });
+
+  it('includes X-Proxy-Bridge and X-Upstream-Error headers on /fetch error replies', async () => {
+    const req = new Readable({ read() { this.push(null); } });
+    req.method = 'GET';
+    req.url = '/fetch?url=http%3A%2F%2F127.0.0.1%2Fblocked';
+    req.headers = { host: 'localhost' };
+
+    let statusCode = 0;
+    let headersOut = {};
+    const res = {
+      writeHead(code, hdrs) {
+        statusCode = code;
+        headersOut = hdrs || {};
+      },
+      end() {},
+    };
+    await handleRequest(req, res);
+    assert.equal(statusCode, 403);
+    assert.equal(headersOut['X-Proxy-Bridge'], 'komikku-v2');
+    assert.equal(headersOut['X-Upstream-Error'], '1');
   });
 });
