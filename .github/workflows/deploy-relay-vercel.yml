@@ -40,6 +40,18 @@ jobs:
             printf '%s' "$VERCEL_CONFIG" > ~/.vercel/config.json
           fi
 
+      - name: Disconnect Auto-Git Repo Link (prevents repo-root deploys overwriting Edge relay)
+        env:
+          V_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          ORG_SCOPE: ${{ secrets.VERCEL_ORG_ID }}
+        run: |
+          TEAM="${ORG_SCOPE:-team_SYso2o6L4hc49njYuLDaZWb1}"
+          HTTP_CODE=$(curl -sS -o /tmp/unlink.json -w "%{http_code}" -X DELETE \
+            -H "Authorization: Bearer $V_TOKEN" \
+            "https://api.vercel.com/v9/projects/korotomi-image-relay/link?teamId=${TEAM}")
+          echo "Unlink Git integration HTTP=${HTTP_CODE}"
+          cat /tmp/unlink.json || true
+
       - name: Deploy to Vercel Production
         working-directory: relay-vercel
         env:
@@ -51,3 +63,17 @@ jobs:
           URL=$(npx --yes vercel@latest deploy --prod --yes --token "$V_TOKEN")
           echo "DEPLOYED_URL=$URL"
           echo "PRODUCTION_ALIAS=https://korotomi-image-relay.vercel.app"
+
+      - name: Post-Deploy Live Smoke & Security Verification
+        run: |
+          set -euo pipefail
+          sleep 3
+          HEALTH=$(curl -fsS --max-time 20 "https://korotomi-image-relay.vercel.app/health")
+          echo "HEALTH=$HEALTH"
+          echo "$HEALTH" | grep -q '"platform":"vercel-edge"'
+          LEAK_CODE=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 15 "https://korotomi-image-relay.vercel.app/server.js")
+          echo "SERVER_JS_HTTP=$LEAK_CODE"
+          if [ "$LEAK_CODE" = "200" ]; then
+            echo "ERROR: server.js is still publicly exposed on Vercel!"
+            exit 1
+          fi

@@ -341,6 +341,7 @@ export function buildUpstreamHeaders(targetUrl, refUrl) {
   const upstreamHeaders = new Headers({
     'User-Agent': DEFAULT_UA,
     Accept: 'image/avif,image/webp,image/apng,image/jpeg,image/png,image/*;q=0.8',
+    'Accept-Encoding': 'identity',
     'Accept-Language': 'ar,en-US;q=0.9,en;q=0.8',
   });
   if (refUrl) {

@@ -1031,4 +1031,24 @@ describe('Wave 1A Hardening (Shared Relay Core, Magic-Byte Sniff, Byte Cap, Cros
     assert.equal(headersOut['X-Proxy-Bridge'], 'komikku-v2');
     assert.equal(headersOut['X-Upstream-Error'], '1');
   });
+
+  it('createPinnedLookup preserves multi-address Happy Eyeballs list and relays request Accept-Encoding: identity', async () => {
+    const lookup = createPinnedLookup({
+      address: '1.1.1.1',
+      family: 4,
+      addresses: [
+        { address: '1.1.1.1', family: 4 },
+        { address: '2606:4700:4700::1111', family: 6 },
+      ],
+    });
+    const allList = await new Promise((resolve, reject) => {
+      lookup('dual.example', { all: true }, (err, list) => (err ? reject(err) : resolve(list)));
+    });
+    assert.deepEqual(allList, [
+      { address: '1.1.1.1', family: 4 },
+      { address: '2606:4700:4700::1111', family: 6 },
+    ]);
+    const coreSrc = fs.readFileSync(new URL('./relay-shared/core.js', import.meta.url), 'utf8');
+    assert.ok(coreSrc.includes("'Accept-Encoding': 'identity'"), 'relay-shared must send Accept-Encoding: identity');
+  });
 });

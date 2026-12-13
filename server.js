@@ -176,12 +176,16 @@ function releaseCompressSlot() {
  * Supports both opts.all === true (returns [{ address, family }]) and legacy single-address callback.
  */
 export function createPinnedLookup(resolved) {
+  const list = Array.isArray(resolved?.addresses) && resolved.addresses.length > 0
+    ? resolved.addresses.map((e) => ({ address: e.address, family: e.family }))
+    : [{ address: resolved.address, family: resolved.family }];
+  const primary = list[0];
   return (_host, opts, cb) => {
     const callback = typeof opts === 'function' ? opts : cb;
     if (opts && typeof opts === 'object' && opts.all) {
-      return callback(null, [{ address: resolved.address, family: resolved.family }]);
+      return callback(null, list.map((e) => ({ address: e.address, family: e.family })));
     }
-    return callback(null, resolved.address, resolved.family);
+    return callback(null, primary.address, primary.family);
   };
 }
 
@@ -608,7 +612,12 @@ async function resolveAndValidateHost(hostname) {
       throw new HttpError(403, 'Origin resolved to a private or reserved IP address');
     }
   }
-  return results[0];
+  const sorted = [...results].sort((a, b) => a.family - b.family);
+  return {
+    address: sorted[0].address,
+    family: sorted[0].family,
+    addresses: sorted.map((e) => ({ address: e.address, family: e.family })),
+  };
 }
 
 class HttpError extends Error {
@@ -1712,7 +1721,7 @@ async function handleRequestInner(req, res, parsedUrl) {
       res.writeHead(503, {
         'Content-Type': 'application/json',
         'Retry-After': '2',
-        'X-Proxy-Bridge': 'komikku-v2',
+        'X-Proxy-Busy': '1',
       });
       res.end(JSON.stringify({ error: 'Bridge busy; retry shortly' }));
       return;
@@ -1860,8 +1869,22 @@ async function handleRequestInner(req, res, parsedUrl) {
 
       let origBuf;
       let result;
+      const compressAbortController = new AbortController();
+      let clientAborted = false;
+      const onCompressClose = () => {
+        if (!res.writableEnded) {
+          clientAborted = true;
+          compressAbortController.abort();
+        }
+      };
+      if (typeof res.on === 'function') res.on('close', onCompressClose);
       try {
-        const fetched = await safeFetchImageBuffer(targetUrl, { referer, userAgent });
+        const fetched = await safeFetchImageBuffer(targetUrl, {
+          referer,
+          userAgent,
+          signal: compressAbortController.signal,
+        });
+        if (clientAborted) return;
         origBuf = fetched.buffer;
         // Pass withSharpSlot into pipeline.js so ONLY Sharp decode/encode holds CPU slots (never Lens HTTP I/O!)
         result = await compressImageBuffer(origBuf, fetched.magic, {
@@ -1875,10 +1898,18 @@ async function handleRequestInner(req, res, parsedUrl) {
           adaptive: parsedUrl.searchParams.get('adaptive'),
           runCpuSlot: withSharpSlot,
           onPreQuantized: wantTr
-            ? (rawPixels, info, signal) => translateRawImageWithLens(rawPixels, info, { targetLang, signal })
+            ? (rawPixels, info, signal) => {
+                const combinedSignal =
+                  typeof AbortSignal.any === 'function' && signal
+                    ? AbortSignal.any([signal, compressAbortController.signal])
+                    : compressAbortController.signal;
+                return translateRawImageWithLens(rawPixels, info, { targetLang, signal: combinedSignal });
+              }
             : null,
         });
+        if (clientAborted) return;
       } finally {
+        if (typeof res.off === 'function') res.off('close', onCompressClose);
         releaseCompressSlot();
       }
 

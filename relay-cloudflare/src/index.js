@@ -189,7 +189,7 @@ export default {
         'x-content-type-options': 'nosniff',
         'x-korotomi-relay': 'cloudflare',
       });
-      if (contentLength > 0) {
+      if (contentLength > 0 && !upstream.headers.get('content-encoding')) {
         respHeaders.set('content-length', String(contentLength));
       }
 
