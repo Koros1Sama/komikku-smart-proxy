@@ -15,6 +15,11 @@ import {
   parseBoolFlag,
 } from './pipeline.js';
 import { translateRawImageWithLens } from './lens-translator.js';
+import {
+  DebugReportStore,
+  MAX_DEBUG_REPORT_BYTES,
+  scrubSensitiveText,
+} from './debug-store.js';
 
 const gzipAsync = promisify(zlib.gzip);
 const gunzipAsync = promisify(zlib.gunzip);
@@ -263,6 +268,7 @@ export class ByteLruCache {
 }
 
 const responseCache = new ByteLruCache(CACHE_MAX_BYTES);
+const debugReportStore = new DebugReportStore();
 
 export function evaluateMemoryPressure(
   rssBytes,
@@ -1623,6 +1629,80 @@ async function handleKorotomiUpdateRequest(req, res, parsedUrl, path) {
   res.end(JSON.stringify({ error: 'Not found' }));
 }
 
+async function handleKorotomiDebugRequest(req, res, parsedUrl, path) {
+  if (req.method === 'POST' && path === '/korotomi-debug/report') {
+    if (KOROTOMI_UPDATE_KEYS.length === 0) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Debug report endpoint key not configured' }));
+      return;
+    }
+    if (!checkKorotomiUpdateAuth(req, parsedUrl)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized debug client' }));
+      return;
+    }
+    const body = await readJsonBody(req, MAX_DEBUG_REPORT_BYTES);
+    const ingested = debugReportStore.ingest(body);
+    if (ingested.rateLimited) {
+      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '60' });
+      res.end(JSON.stringify({ error: 'Debug report rate limit exceeded; try later' }));
+      return;
+    }
+    res.writeHead(201, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        id: ingested.id,
+        receivedAt: ingested.receivedAt,
+      }),
+    );
+    return;
+  }
+
+  // Admin read/clear endpoints require private owner PROXY_KEY (never readable with embedded APK update key!)
+  if (!checkAuth(req, parsedUrl)) {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Unauthorized: owner PROXY_KEY required to read debug reports' }));
+    return;
+  }
+
+  if (req.method === 'GET' && path === '/korotomi-debug/reports') {
+    const reports = debugReportStore.list({
+      limit: parsedUrl.searchParams.get('limit'),
+      category: parsedUrl.searchParams.get('category'),
+      mode: parsedUrl.searchParams.get('mode'),
+      install: parsedUrl.searchParams.get('install'),
+      full: parseBoolFlag(parsedUrl.searchParams.get('full'), false),
+    });
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ count: reports.length, store: debugReportStore.stats(), reports }));
+    return;
+  }
+
+  const singleMatch = /^\/korotomi-debug\/reports\/(DBG-[A-F0-9]{6})$/i.exec(path);
+  if (req.method === 'GET' && singleMatch) {
+    const found = debugReportStore.get(singleMatch[1]);
+    if (!found) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Debug report not found or evicted' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(found));
+    return;
+  }
+
+  if (req.method === 'DELETE' && path === '/korotomi-debug/reports') {
+    debugReportStore.clear();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, cleared: true }));
+    return;
+  }
+
+  res.writeHead(404, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ error: 'Not found' }));
+}
+
 export async function handleRequest(req, res) {
   if (typeof res.on === 'function') {
     res.on('error', () => {});
@@ -1656,6 +1736,11 @@ async function handleRequestInner(req, res, parsedUrl) {
     return;
   }
 
+  if (path.startsWith('/korotomi-debug/')) {
+    await handleKorotomiDebugRequest(req, res, parsedUrl, path);
+    return;
+  }
+
   if (req.method === 'GET' && path === '/health') {
     const wantsAuthVerify =
       parsedUrl.searchParams.get('verify') === '1' || Boolean(req.headers['x-proxy-key']);
@@ -1681,7 +1766,7 @@ async function handleRequestInner(req, res, parsedUrl) {
       JSON.stringify({
         status: 'ok',
         service: 'komikku-smart-proxy',
-        version: '2.6.0',
+        version: '2.7.0',
         engine: hasCjpegli ? 'sharp/libvips + google/jpegli' : 'sharp/libvips',
         allocator: String(process.env.LD_PRELOAD || '').includes('jemalloc') ? 'jemalloc' : 'default',
         features: [
@@ -1704,6 +1789,7 @@ async function handleRequestInner(req, res, parsedUrl) {
           'polite-anti-ban-limiter',
           'lens-translate-ar',
           'oom-guard-jemalloc',
+          'remote-debug-telemetry',
         ],
         authRequired: Boolean(PROXY_KEY),
         uptimeSec: Math.round((Date.now() - serverStats.startedAt) / 1000),
@@ -1722,6 +1808,7 @@ async function handleRequestInner(req, res, parsedUrl) {
           maxMb: Math.round(CACHE_MAX_BYTES / (1024 * 1024)),
           hits: serverStats.cacheHits,
         },
+        debugReports: debugReportStore.stats(),
         stats: serverStats,
       }),
     );
@@ -2365,4 +2452,13 @@ if (isMain && process.env.NODE_ENV !== 'test') {
   });
 }
 
-export { server, compressImageBuffer, compressAndSliceForBundle, acquireCompressSlot, releaseCompressSlot };
+export {
+  server,
+  compressImageBuffer,
+  compressAndSliceForBundle,
+  acquireCompressSlot,
+  releaseCompressSlot,
+  debugReportStore,
+  DebugReportStore,
+  scrubSensitiveText,
+};

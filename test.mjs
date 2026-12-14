@@ -26,6 +26,9 @@ import {
   releaseCompressSlot,
   MAX_INFLIGHT_COMPRESS,
   evaluateMemoryPressure,
+  debugReportStore,
+  DebugReportStore,
+  scrubSensitiveText,
 } from './server.js';
 import {
   analyzePageContent,
@@ -1111,5 +1114,95 @@ describe('Wave 1A Hardening (Shared Relay Core, Magic-Byte Sniff, Byte Cap, Cros
     for (const m of meta) {
       assert.equal('buffer' in m, false, 'Return metadata must not retain slice Buffers when onSliceReady is used');
     }
+  });
+
+  it('remote debug telemetry endpoints scrub secrets, enforce auth, cap memory, and return DBG reference IDs', async () => {
+    // 1. Secret scrubber masks Bearer, GitHub PAT, Google API key, update key, cf_clearance, and proxy headers
+    const dirty =
+      'Authorization: Bearer sk_live_secret1234567890 ghp_abcdefghijklmnopqrstuvwxyz123456 ' +
+      'AIzaSyTestKey12345678901234567890 cf_clearance=supersecretcookie123 X-Proxy-Key: myproxykey999';
+    const clean = scrubSensitiveText(dirty);
+    assert.equal(clean.includes('sk_live_secret'), false);
+    assert.equal(clean.includes('ghp_abc'), false);
+    assert.equal(clean.includes('AIzaSyTestKey'), false);
+    assert.equal(clean.includes('supersecretcookie'), false);
+    assert.equal(clean.includes('myproxykey999'), false);
+
+    // 2. Bounded ring store evicts oldest and enforces per-install auto rate limit
+    const store = new DebugReportStore({ maxReports: 2 });
+    const r1 = store.ingest({ mode: 'auto', category: 'download', summary: 'err1', installationId: 'dev1' });
+    const r2 = store.ingest({ mode: 'auto', category: 'download', summary: 'err2', installationId: 'dev1' });
+    const r3 = store.ingest({ mode: 'manual', category: 'download', summary: 'err3', installationId: 'dev1' });
+    assert.match(r1.id, /^DBG-[A-F0-9]{6}$/);
+    assert.equal(store.get(r1.id), null, 'Oldest report must be evicted when maxReports=2');
+    assert.equal(store.get(r3.id)?.summary, 'err3');
+    assert.equal(store.list().map((x) => x.id)[0], r3.id);
+
+    // 3. HTTP POST /korotomi-debug/report rejects unauthenticated, accepts update key, and GET retrieves full report
+    debugReportStore.clear();
+    const invoke = async (method, url, headers = {}, bodyObj = null) => {
+      const payload = bodyObj ? Buffer.from(JSON.stringify(bodyObj), 'utf8') : null;
+      const req = new Readable({
+        read() {
+          if (payload) this.push(payload);
+          this.push(null);
+        },
+      });
+      req.method = method;
+      req.url = url;
+      req.headers = { host: 'localhost', ...headers };
+      let status = 0;
+      let outHeaders = {};
+      const outChunks = [];
+      const res = {
+        headersSent: false,
+        writableEnded: false,
+        writeHead(code, h) {
+          status = code;
+          outHeaders = h || {};
+          this.headersSent = true;
+        },
+        end(chunk) {
+          if (chunk) outChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+          this.writableEnded = true;
+        },
+      };
+      await handleRequest(req, res);
+      return { status, headers: outHeaders, json: JSON.parse(Buffer.concat(outChunks).toString('utf8')) };
+    };
+
+    const unauth = await invoke('POST', '/korotomi-debug/report', {}, { summary: 'test' });
+    assert.equal(unauth.status, 401);
+
+    const postOk = await invoke(
+      'POST',
+      '/korotomi-debug/report',
+      { 'x-korotomi-update-key': 'krtm_upd_9f4b2a7e8c1d5036e9a4f2c7b8103d5e' },
+      {
+        mode: 'manual',
+        category: 'download',
+        appVersion: '1.20.5',
+        versionCode: 112,
+        sourceName: 'Team X',
+        summary: 'Download failed (18/18) Bearer secret1234567890',
+        events: [{ ts: '2026-12-15T00:00:00Z', lvl: 'E', cat: 'downloader', src: 'Team X', msg: 'pages_null' }],
+      },
+    );
+    assert.equal(postOk.status, 201);
+    assert.match(postOk.json.id, /^DBG-[A-F0-9]{6}$/);
+
+    const listRes = await invoke('GET', '/korotomi-debug/reports?category=download');
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.json.count, 1);
+    assert.equal(listRes.json.reports[0].summary.includes('secret1234567890'), false);
+
+    const singleRes = await invoke('GET', `/korotomi-debug/reports/${postOk.json.id}`);
+    assert.equal(singleRes.status, 200);
+    assert.equal(singleRes.json.events.length, 1);
+    assert.equal(singleRes.json.events[0].msg, 'pages_null');
+
+    const dockerSrc = fs.readFileSync(new URL('./Dockerfile', import.meta.url), 'utf8');
+    assert.ok(dockerSrc.includes('debug-store.js'), 'Dockerfile must copy debug-store.js');
+    debugReportStore.clear();
   });
 });
