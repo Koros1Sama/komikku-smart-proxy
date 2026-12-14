@@ -589,9 +589,10 @@ export function buildOverlayFromLensResponse(decoded, rawPixels, info, targetLan
 export async function translateRawImageWithLens(rawPixels, info, opts = {}) {
   const targetLang = String(opts.targetLang || 'ar').trim() || 'ar';
   const signal = opts.signal;
+  const runCpuSlot = typeof opts.runCpuSlot === 'function' ? opts.runCpuSlot : (fn) => fn();
   try {
     if (signal?.aborted) throw new Error('Google Lens request aborted');
-    const { jpegBuffer, width, height } = await prepareLensJpegFromRaw(rawPixels, info);
+    const { jpegBuffer, width, height } = await runCpuSlot(() => prepareLensJpegFromRaw(rawPixels, info));
     if (signal?.aborted) throw new Error('Google Lens request aborted');
     const reqPayload = encodeLensTranslateRequest({
       imageBytes: jpegBuffer,

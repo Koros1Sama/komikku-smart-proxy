@@ -57,22 +57,25 @@ const PUBLIC_BASE_URL = (() => {
 const RELEASE_CACHE_TTL_MS = 5 * 60 * 1000;
 const RELEASE_REFRESH_COOLDOWN_MS = 60 * 1000;
 let releaseCacheEntry = { data: null, expiresAt: 0, lastForcedRefreshAt: 0 };
-const MAX_INFLIGHT_FETCH = Math.max(1, Number(process.env.MAX_INFLIGHT_FETCH || 24));
-const MAX_INFLIGHT_COMPRESS = Math.max(1, Number(process.env.MAX_INFLIGHT_COMPRESS || 4));
-const MAX_QUEUED_COMPRESS = Math.max(4, Number(process.env.MAX_QUEUED_COMPRESS || 20));
-const COMPRESS_QUEUE_TIMEOUT_MS = Math.max(1000, Number(process.env.COMPRESS_QUEUE_TIMEOUT_MS || 12000));
+const MAX_INFLIGHT_FETCH = Math.max(1, Number(process.env.MAX_INFLIGHT_FETCH || 12));
+export const MAX_INFLIGHT_COMPRESS = Math.max(1, Number(process.env.MAX_INFLIGHT_COMPRESS || 2));
+const MAX_QUEUED_COMPRESS = Math.max(4, Number(process.env.MAX_QUEUED_COMPRESS || 24));
+const COMPRESS_QUEUE_TIMEOUT_MS = Math.max(1000, Number(process.env.COMPRESS_QUEUE_TIMEOUT_MS || 14000));
 const MAX_CONCURRENT_BUNDLES = Math.max(1, Number(process.env.MAX_CONCURRENT_BUNDLES || 1));
+const BUNDLE_PAGE_CONCURRENCY = Math.max(1, Number(process.env.BUNDLE_PAGE_CONCURRENCY || 1));
 const MAX_CONCURRENT_APK_STREAMS = Math.max(1, Number(process.env.MAX_CONCURRENT_APK_STREAMS || 2));
 let inflightFetchCount = 0;
 let inflightCompressCount = 0;
 const compressWaiters = [];
 let inflightBundleCount = 0;
 let inflightApkStreamCount = 0;
-const MAX_DOWNLOAD_BYTES = Number(process.env.MAX_DOWNLOAD_BYTES || 35 * 1024 * 1024); // 35 MB cap
-const MAX_FETCH_BYTES = Number(process.env.MAX_FETCH_BYTES || 15 * 1024 * 1024); // 15 MB cap for HTML/JSON bridge
+const MAX_DOWNLOAD_BYTES = Number(process.env.MAX_DOWNLOAD_BYTES || 20 * 1024 * 1024); // 20 MB cap
+const MAX_FETCH_BYTES = Number(process.env.MAX_FETCH_BYTES || 8 * 1024 * 1024); // 8 MB cap for HTML/JSON bridge
 const FETCH_TIMEOUT_MS = Number(process.env.FETCH_TIMEOUT_MS || 15000);
 const MAX_REDIRECTS = 5;
-const CACHE_MAX_BYTES = Number(process.env.CACHE_MAX_BYTES || 32 * 1024 * 1024); // 32 MB RAM LRU cache
+const CACHE_MAX_BYTES = Number(process.env.CACHE_MAX_BYTES || 12 * 1024 * 1024); // 12 MB RAM LRU cache
+const MEMORY_SOFT_LIMIT_MB = Math.max(64, Number(process.env.MEMORY_SOFT_LIMIT_MB || 300));
+const MEMORY_HARD_LIMIT_MB = Math.max(MEMORY_SOFT_LIMIT_MB + 32, Number(process.env.MEMORY_HARD_LIMIT_MB || 380));
 const COVER_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours for compressed covers
 const HTML_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes for catalog/chapter HTML/JSON
 const TR_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes for /compress -> /tr/:id side-channel overlays
@@ -83,12 +86,14 @@ const DEFAULT_UA =
 const httpKeepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 32, maxFreeSockets: 16 });
 const httpsKeepAliveAgent = new https.Agent({ keepAlive: true, maxSockets: 32, maxFreeSockets: 16 });
 
-// Keep libvips memory strictly bounded on 512MB Render Free containers
-sharp.concurrency(2);
-sharp.cache({ memory: 24, files: 0, items: 20 });
+// Keep libvips memory strictly bounded on 512MB / 0.1-vCPU Render Free containers:
+// sharp.cache(false) prevents libvips retaining dead tile buffers across unique manga pages,
+// and concurrency(1) + SHARP_MAX_CONCURRENT=1 halves peak native libaom/libvips RAM spikes.
+sharp.concurrency(Math.max(1, Number(process.env.SHARP_THREADS || 1)));
+sharp.cache(false);
 
 // Global semaphore bounding concurrent sharp image encodes across all requests (prevents 512MB OOM)
-const SHARP_MAX_CONCURRENT = Math.max(1, Number(process.env.SHARP_MAX_CONCURRENT || 2));
+const SHARP_MAX_CONCURRENT = Math.max(1, Number(process.env.SHARP_MAX_CONCURRENT || 1));
 let sharpActive = 0;
 const sharpWaiters = [];
 function withSharpSlot(fn) {
@@ -250,9 +255,47 @@ export class ByteLruCache {
     this.totalBytes -= existing.byteLength;
     this.map.delete(key);
   }
+
+  clear() {
+    this.map.clear();
+    this.totalBytes = 0;
+  }
 }
 
 const responseCache = new ByteLruCache(CACHE_MAX_BYTES);
+
+export function evaluateMemoryPressure(
+  rssBytes,
+  limits = { softLimitMb: MEMORY_SOFT_LIMIT_MB, hardLimitMb: MEMORY_HARD_LIMIT_MB },
+) {
+  const rssMb = rssBytes / (1024 * 1024);
+  if (rssMb >= limits.hardLimitMb) return 'reject';
+  if (rssMb >= limits.softLimitMb) return 'evict';
+  return 'ok';
+}
+
+function evictCacheIfUnderMemoryPressure() {
+  const state = evaluateMemoryPressure(process.memoryUsage().rss);
+  if (state !== 'ok' && responseCache.map.size > 0) {
+    responseCache.clear();
+  }
+  return state;
+}
+
+function admitUnderMemoryBudget(res) {
+  const state = evictCacheIfUnderMemoryPressure();
+  if (state !== 'reject') return true;
+  serverStats.memoryPressureRejects++;
+  if (res && !res.headersSent) {
+    res.writeHead(503, {
+      'Content-Type': 'application/json',
+      'Retry-After': '4',
+      'X-Proxy-Busy': '1',
+    });
+    res.end(JSON.stringify({ error: 'Proxy under high memory pressure; retry shortly' }));
+  }
+  return false;
+}
 
 /**
  * Per-origin polite concurrency & pacing limiter (max 3 concurrent + 150ms spacing per host).
@@ -336,6 +379,7 @@ const serverStats = {
   cacheHits: 0,
   speculativePrefetches: 0,
   rateLimit429Count: 0,
+  memoryPressureRejects: 0,
   bytesOriginalTotal: 0,
   bytesCompressedTotal: 0,
   translationsTotal: 0,
@@ -1630,14 +1674,16 @@ async function handleRequestInner(req, res, parsedUrl) {
     }
 
     const mem = process.memoryUsage();
+    const toMb = (bytes) => Number((bytes / (1024 * 1024)).toFixed(1));
     const hasCjpegli = Boolean(await detectCjpegliBinary());
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(
       JSON.stringify({
         status: 'ok',
         service: 'komikku-smart-proxy',
-        version: '2.5.0',
+        version: '2.6.0',
         engine: hasCjpegli ? 'sharp/libvips + google/jpegli' : 'sharp/libvips',
+        allocator: String(process.env.LD_PRELOAD || '').includes('jemalloc') ? 'jemalloc' : 'default',
         features: [
           'avif-auto',
           'webp-sharp-yuv',
@@ -1657,10 +1703,19 @@ async function handleRequestInner(req, res, parsedUrl) {
           'keepalive-pool',
           'polite-anti-ban-limiter',
           'lens-translate-ar',
+          'oom-guard-jemalloc',
         ],
         authRequired: Boolean(PROXY_KEY),
         uptimeSec: Math.round((Date.now() - serverStats.startedAt) / 1000),
         memoryMb: Math.round(mem.rss / (1024 * 1024)),
+        memoryDetail: {
+          rssMb: toMb(mem.rss),
+          heapUsedMb: toMb(mem.heapUsed),
+          externalMb: toMb(mem.external),
+          arrayBuffersMb: toMb(mem.arrayBuffers),
+          softLimitMb: MEMORY_SOFT_LIMIT_MB,
+          hardLimitMb: MEMORY_HARD_LIMIT_MB,
+        },
         cache: {
           entries: responseCache.map.size,
           usedMb: Number((responseCache.totalBytes / (1024 * 1024)).toFixed(2)),
@@ -1857,17 +1912,25 @@ async function handleRequestInner(req, res, parsedUrl) {
         }
       }
 
+      if (!admitUnderMemoryBudget(res)) {
+        return;
+      }
+
       const slotResult = await acquireCompressSlot(res);
       if (slotResult === null) {
         return; // Client disconnected while queued
       }
       if (!slotResult) {
-        res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '3' });
+        res.writeHead(503, {
+          'Content-Type': 'application/json',
+          'Retry-After': '3',
+          'X-Proxy-Busy': '1',
+        });
         res.end(JSON.stringify({ error: 'Proxy busy; retry shortly' }));
         return;
       }
 
-      let origBuf;
+      let origSize = 0;
       let result;
       const compressAbortController = new AbortController();
       let clientAborted = false;
@@ -1885,7 +1948,8 @@ async function handleRequestInner(req, res, parsedUrl) {
           signal: compressAbortController.signal,
         });
         if (clientAborted) return;
-        origBuf = fetched.buffer;
+        let origBuf = fetched.buffer;
+        origSize = origBuf.length;
         // Pass withSharpSlot into pipeline.js so ONLY Sharp decode/encode holds CPU slots (never Lens HTTP I/O!)
         result = await compressImageBuffer(origBuf, fetched.magic, {
           w: wParam,
@@ -1903,26 +1967,31 @@ async function handleRequestInner(req, res, parsedUrl) {
                   typeof AbortSignal.any === 'function' && signal
                     ? AbortSignal.any([signal, compressAbortController.signal])
                     : compressAbortController.signal;
-                return translateRawImageWithLens(rawPixels, info, { targetLang, signal: combinedSignal });
+                return translateRawImageWithLens(rawPixels, info, {
+                  targetLang,
+                  signal: combinedSignal,
+                  runCpuSlot: withSharpSlot,
+                });
               }
             : null,
         });
+        origBuf = null;
         if (clientAborted) return;
       } finally {
         if (typeof res.off === 'function') res.off('close', onCompressClose);
         releaseCompressSlot();
       }
 
-      const saved = Math.max(0, origBuf.length - result.buffer.length);
+      const saved = Math.max(0, origSize - result.buffer.length);
       serverStats.requestsSuccess++;
-      serverStats.bytesOriginalTotal += origBuf.length;
+      serverStats.bytesOriginalTotal += origSize;
       serverStats.bytesCompressedTotal += result.buffer.length;
 
       const headers = {
         'Content-Type': result.contentType,
         'Content-Length': result.buffer.length,
         'X-Content-Type-Options': 'nosniff',
-        'X-Original-Size': String(origBuf.length),
+        'X-Original-Size': String(origSize),
         'X-Compressed-Size': String(result.buffer.length),
         'X-Saved-Bytes': String(saved),
         'X-Proxy-Tier': result.tierLabel,
@@ -1984,11 +2053,18 @@ async function handleRequestInner(req, res, parsedUrl) {
     return;
   }
 
-  // Streaming Turbo-CBZ chapter bundler endpoint (O(1) RAM per page for 512MB Render Free)
+  // Streaming Turbo-CBZ chapter bundler endpoint (O(1) RAM per slice for 512MB Render Free)
   if (req.method === 'POST' && path === '/chapter-bundle') {
     serverStats.requestsTotal++;
+    if (!admitUnderMemoryBudget(res)) {
+      return;
+    }
     if (inflightBundleCount >= MAX_CONCURRENT_BUNDLES) {
-      res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '5' });
+      res.writeHead(503, {
+        'Content-Type': 'application/json',
+        'Retry-After': '5',
+        'X-Proxy-Busy': '1',
+      });
       res.end(JSON.stringify({ error: 'Another chapter bundle is in progress; retry shortly' }));
       return;
     }
@@ -2123,9 +2199,11 @@ async function handleRequestInner(req, res, parsedUrl) {
       };
 
       try {
-        // Process at most 2 pages concurrently and stream each page's slices immediately into ZIP
-        await runWithConcurrency(pages, 2, async (p) => {
+        // Process 1 page at a time by default on 512MB Render and stream every slice immediately into ZIP
+        // so tall webtoons never accumulate all slice Buffers in memory simultaneously.
+        await runWithConcurrency(pages, BUNDLE_PAGE_CONCURRENCY, async (p) => {
           if (clientAborted || earlyAbortBlocked) return;
+          evictCacheIfUnderMemoryPressure();
           const idx = Number(p.index);
           if (!Number.isInteger(idx) || idx < 0 || !p.url) {
             failedPages.push({ index: p.index, url: p.url, error: 'Invalid page descriptor' });
@@ -2133,35 +2211,20 @@ async function handleRequestInner(req, res, parsedUrl) {
           }
           const prefix = String(idx).padStart(digitCount, '0');
           try {
-            const { buffer: origBuf, magic } = await safeFetchImageBuffer(p.url, {
+            let { buffer: origBuf, magic } = await safeFetchImageBuffer(p.url, {
               referer: p.referer,
               userAgent: p.userAgent,
               signal: bundleAbortController.signal,
             });
+            const origLen = origBuf.length;
             if (clientAborted) return;
-            const bundleOpts = wantTranslate
-              ? {
-                  ...body,
-                  tr: true,
-                  runCpuSlot: withSharpSlot,
-                  onSliceTranslate: (sliceRaw, sliceInfo) =>
-                    translateRawImageWithLens(sliceRaw, sliceInfo, {
-                      targetLang,
-                      signal: bundleAbortController.signal,
-                    }),
-                }
-              : { ...body, runCpuSlot: withSharpSlot };
-            const slices = await compressAndSliceForBundle(origBuf, magic, prefix, bundleOpts);
-            if (clientAborted) return;
-            if (!Array.isArray(slices) || slices.length === 0) {
-              failedPages.push({ index: idx, url: p.url, error: 'Empty compressed slice output' });
-              return;
-            }
-            ensureArchiveStarted();
             let sliceBytes = 0;
-            for (const s of slices) {
-              if (clientAborted) break;
+            let pageSliceCount = 0;
+            const onSliceReady = async (s) => {
+              if (clientAborted) return;
+              ensureArchiveStarted();
               sliceBytes += s.buffer.length;
+              pageSliceCount++;
               await appendWithBackpressure(s.buffer, { name: s.filename });
               filesPacked++;
               if (wantTranslate && s.translation) {
@@ -2183,9 +2246,30 @@ async function handleRequestInner(req, res, parsedUrl) {
                   serverStats.translationsFailed++;
                 }
               }
+            };
+            const bundleOpts = wantTranslate
+              ? {
+                  ...body,
+                  tr: true,
+                  runCpuSlot: withSharpSlot,
+                  onSliceReady,
+                  onSliceTranslate: (sliceRaw, sliceInfo) =>
+                    translateRawImageWithLens(sliceRaw, sliceInfo, {
+                      targetLang,
+                      signal: bundleAbortController.signal,
+                      runCpuSlot: withSharpSlot,
+                    }),
+                }
+              : { ...body, runCpuSlot: withSharpSlot, onSliceReady };
+            await compressAndSliceForBundle(origBuf, magic, prefix, bundleOpts);
+            origBuf = null;
+            if (clientAborted) return;
+            if (pageSliceCount === 0) {
+              failedPages.push({ index: idx, url: p.url, error: 'Empty compressed slice output' });
+              return;
             }
-            pageSlices[prefix] = slices.length;
-            origTotal += origBuf.length;
+            pageSlices[prefix] = pageSliceCount;
+            origTotal += origLen;
             compTotal += sliceBytes;
             succeededPages++;
           } catch (err) {

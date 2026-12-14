@@ -24,12 +24,15 @@ import {
   mergeSameOriginRedirectCookies,
   acquireCompressSlot,
   releaseCompressSlot,
+  MAX_INFLIGHT_COMPRESS,
+  evaluateMemoryPressure,
 } from './server.js';
 import {
   analyzePageContent,
   trimVerticalGutters,
   findSeamAwareCuts,
   mapQualityToAvif,
+  AVIF_AUTO_MAX_PIXELS,
 } from './pipeline.js';
 import {
   encodeLensTranslateRequest,
@@ -976,15 +979,15 @@ describe('Wave 1A Hardening (Shared Relay Core, Magic-Byte Sniff, Byte Cap, Cros
     assert.equal(badRes.ok, false);
   });
 
-  it('queues >4 concurrent /compress slots in FIFO order and drops disconnected clients via res close', async () => {
+  it('queues >MAX_INFLIGHT_COMPRESS concurrent /compress slots in FIFO order and drops disconnected clients via res close', async () => {
     const makeRes = () => {
       const ee = new EventEmitter();
       ee.destroyed = false;
       ee.writableEnded = false;
       return ee;
     };
-    // Fill all 4 active compress slots
-    const active = [makeRes(), makeRes(), makeRes(), makeRes()];
+    // Fill all active compress slots
+    const active = Array.from({ length: MAX_INFLIGHT_COMPRESS }, () => makeRes());
     for (const r of active) {
       assert.equal(await acquireCompressSlot(r), true);
     }
@@ -1006,8 +1009,7 @@ describe('Wave 1A Hardening (Shared Relay Core, Magic-Byte Sniff, Byte Cap, Cros
       releaseCompressSlot();
       assert.equal(await pB, true);
     } finally {
-      // Release all 4 active slots (original 2 remaining + queuedA + queuedB)
-      for (let i = 0; i < 4; i++) releaseCompressSlot();
+      for (let i = 0; i < MAX_INFLIGHT_COMPRESS; i++) releaseCompressSlot();
     }
   });
 
@@ -1050,5 +1052,64 @@ describe('Wave 1A Hardening (Shared Relay Core, Magic-Byte Sniff, Byte Cap, Cros
     ]);
     const coreSrc = fs.readFileSync(new URL('./relay-shared/core.js', import.meta.url), 'utf8');
     assert.ok(coreSrc.includes("'Accept-Encoding': 'identity'"), 'relay-shared must send Accept-Encoding: identity');
+  });
+
+  it('512MB Render OOM hardening: jemalloc Dockerfile, sharp cache=0/conc=1, memory pressure guard, and streaming slices', async () => {
+    // 1. libvips runtime constraints active on startup
+    assert.equal(sharp.concurrency(), 1);
+    assert.equal(sharp.cache().memory.max, 0);
+
+    // 2. Dockerfile preloads libjemalloc2 with fast page decay + V8 heap cap
+    const dockerSrc = fs.readFileSync(new URL('./Dockerfile', import.meta.url), 'utf8');
+    assert.ok(dockerSrc.includes('libjemalloc2'), 'Dockerfile must install libjemalloc2');
+    assert.ok(dockerSrc.includes('LD_PRELOAD=/usr/local/lib/libjemalloc.so.2'), 'Dockerfile must preload jemalloc');
+    assert.ok(dockerSrc.includes('dirty_decay_ms:1000'), 'Dockerfile must configure fast jemalloc decay');
+    assert.ok(dockerSrc.includes('--max-old-space-size=160'), 'Dockerfile must cap V8 old space');
+
+    // 3. Memory pressure evaluator + ByteLruCache.clear()
+    const MB = 1024 * 1024;
+    assert.equal(evaluateMemoryPressure(200 * MB, { softLimitMb: 300, hardLimitMb: 380 }), 'ok');
+    assert.equal(evaluateMemoryPressure(310 * MB, { softLimitMb: 300, hardLimitMb: 380 }), 'evict');
+    assert.equal(evaluateMemoryPressure(385 * MB, { softLimitMb: 300, hardLimitMb: 380 }), 'reject');
+
+    const cache = new ByteLruCache(1024);
+    cache.set('a', Buffer.alloc(100), 100, 60_000);
+    assert.equal(cache.totalBytes, 100);
+    cache.clear();
+    assert.equal(cache.totalBytes, 0);
+    assert.equal(cache.map.size, 0);
+
+    // 4. Giant >4.5MP unresized scan routes away from high-RAM libaom AVIF to WebP in auto mode
+    assert.equal(AVIF_AUTO_MAX_PIXELS, 4_500_000);
+    const bigPng = await sharp({
+      create: { width: 2000, height: 2500, channels: 3, background: { r: 240, g: 240, b: 240 } },
+    })
+      .png({ compressionLevel: 0 })
+      .toBuffer();
+    const bigRes = await compressImageBuffer(bigPng, 'png', { q: 65, fmt: 'auto', trim: '0', autobw: '0', adaptive: '0' });
+    assert.equal(bigRes.ext, 'webp', 'Images >4.5MP in auto mode must route to WebP to prevent libaom OOM spikes');
+
+    // 5. Streaming onSliceReady callback emits slices immediately without retaining Buffers in return array
+    const tallPng = await sharp(makeNoisyColorBuffer(400, 5000), {
+      raw: { width: 400, height: 5000, channels: 3 },
+    })
+      .png({ compressionLevel: 1 })
+      .toBuffer();
+    const streamed = [];
+    const meta = await compressAndSliceForBundle(tallPng, 'png', '001', {
+      w: 400,
+      q: 65,
+      fmt: 'auto',
+      maxSliceHeight: 2000,
+      onSliceReady: async (slice) => {
+        assert.ok(Buffer.isBuffer(slice.buffer) && slice.buffer.length > 0);
+        streamed.push(slice.filename);
+      },
+    });
+    assert.ok(streamed.length >= 2, `Expected >=2 streamed slices, got ${streamed.length}`);
+    assert.equal(meta.length, streamed.length);
+    for (const m of meta) {
+      assert.equal('buffer' in m, false, 'Return metadata must not retain slice Buffers when onSliceReady is used');
+    }
   });
 });
