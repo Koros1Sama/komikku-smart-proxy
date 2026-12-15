@@ -1205,4 +1205,66 @@ describe('Wave 1A Hardening (Shared Relay Core, Magic-Byte Sniff, Byte Cap, Cros
     assert.ok(dockerSrc.includes('debug-store.js'), 'Dockerfile must copy debug-store.js');
     debugReportStore.clear();
   });
+
+  it('v2.8.0 Turbo-CBZ uses fast AVIF_EFFORT=1 and compresses a 22-page chunked [6,6,6,4] Webtoon cleanly within 512MB RAM', async () => {
+    const { AVIF_EFFORT, compressAndSliceForBundleV2 } = await import('./pipeline.js');
+    assert.equal(AVIF_EFFORT, 1, 'AVIF_EFFORT must default to 1 for 0.1-vCPU Render speed');
+
+    // Generate realistic 900x4800 Webtoon page (triggers 2-slice seam-aware slicing)
+    const w = 900;
+    const h = 4800;
+    const raw = Buffer.alloc(w * h * 3);
+    for (let y = 0; y < h; y++) {
+      const row = y * w * 3;
+      const band = (y % 1200) < 80;
+      for (let x = 0; x < w; x++) {
+        const i = row + x * 3;
+        if (band) {
+          raw[i] = 255; raw[i + 1] = 255; raw[i + 2] = 255;
+        } else {
+          raw[i] = (80 + ((x + y) >> 3)) & 255;
+          raw[i + 1] = (110 + (x >> 2)) & 255;
+          raw[i + 2] = (160 - (y >> 4)) & 255;
+        }
+      }
+    }
+    const samplePageJpg = await sharp(raw, { raw: { width: w, height: h, channels: 3 } })
+      .jpeg({ quality: 85 })
+      .toBuffer();
+
+    const chunks = [6, 6, 6, 4];
+    let pageNum = 0;
+    let totalOrig = 0;
+    let totalComp = 0;
+    let totalSlices = 0;
+    const t0 = Date.now();
+    for (const chunkLen of chunks) {
+      for (let k = 0; k < chunkLen; k++) {
+        pageNum++;
+        const prefix = String(pageNum).padStart(3, '0');
+        let sliceCount = 0;
+        await compressAndSliceForBundleV2(samplePageJpg, 'jpeg', prefix, {
+          w: 900,
+          q: 65,
+          fmt: 'auto',
+          maxSliceHeight: 3800,
+          onSliceReady: async (s) => {
+            sliceCount++;
+            totalComp += s.buffer.length;
+            assert.ok(s.filename.startsWith(prefix), `Unexpected filename ${s.filename}`);
+            assert.ok(s.buffer.length > 100, 'Slice buffer unexpectedly tiny');
+          },
+        });
+        assert.ok(sliceCount >= 1, `Page ${prefix} produced 0 slices`);
+        totalSlices += sliceCount;
+        totalOrig += samplePageJpg.length;
+      }
+    }
+    const elapsedMs = Date.now() - t0;
+    const rssMb = process.memoryUsage().rss / (1024 * 1024);
+    assert.equal(pageNum, 22);
+    assert.ok(totalComp < totalOrig, `Expected AVIF bundle (${totalComp}) < JPEG original (${totalOrig})`);
+    assert.ok(rssMb < 420, `RSS ${rssMb.toFixed(1)}MB exceeded safe Render budget`);
+    assert.ok(elapsedMs < 15000, `22-page chunked encode took ${elapsedMs}ms (too slow)`);
+  });
 });

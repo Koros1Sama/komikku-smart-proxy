@@ -77,6 +77,7 @@ let inflightApkStreamCount = 0;
 const MAX_DOWNLOAD_BYTES = Number(process.env.MAX_DOWNLOAD_BYTES || 20 * 1024 * 1024); // 20 MB cap
 const MAX_FETCH_BYTES = Number(process.env.MAX_FETCH_BYTES || 8 * 1024 * 1024); // 8 MB cap for HTML/JSON bridge
 const FETCH_TIMEOUT_MS = Number(process.env.FETCH_TIMEOUT_MS || 15000);
+const BUNDLE_PAGE_FETCH_DEADLINE_MS = Math.max(8000, Number(process.env.BUNDLE_PAGE_FETCH_DEADLINE_MS || 22000));
 const MAX_REDIRECTS = 5;
 const CACHE_MAX_BYTES = Number(process.env.CACHE_MAX_BYTES || 12 * 1024 * 1024); // 12 MB RAM LRU cache
 const MEMORY_SOFT_LIMIT_MB = Math.max(64, Number(process.env.MEMORY_SOFT_LIMIT_MB || 300));
@@ -1766,7 +1767,7 @@ async function handleRequestInner(req, res, parsedUrl) {
       JSON.stringify({
         status: 'ok',
         service: 'komikku-smart-proxy',
-        version: '2.7.0',
+        version: '2.8.0',
         engine: hasCjpegli ? 'sharp/libvips + google/jpegli' : 'sharp/libvips',
         allocator: String(process.env.LD_PRELOAD || '').includes('jemalloc') ? 'jemalloc' : 'default',
         features: [
@@ -2298,10 +2299,14 @@ async function handleRequestInner(req, res, parsedUrl) {
           }
           const prefix = String(idx).padStart(digitCount, '0');
           try {
+            const pageFetchSignal =
+              typeof AbortSignal.any === 'function'
+                ? AbortSignal.any([bundleAbortController.signal, AbortSignal.timeout(BUNDLE_PAGE_FETCH_DEADLINE_MS)])
+                : bundleAbortController.signal;
             let { buffer: origBuf, magic } = await safeFetchImageBuffer(p.url, {
               referer: p.referer,
               userAgent: p.userAgent,
-              signal: bundleAbortController.signal,
+              signal: pageFetchSignal,
             });
             const origLen = origBuf.length;
             if (clientAborted) return;
